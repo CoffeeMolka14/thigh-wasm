@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>WASM SIMD128 — 2.5D Soft Tissue Sim</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0d0b0f; color: #f3ece8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; pointer-events: none;
+    background: rgba(16, 13, 20, 0.72); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 10px;
+    padding: 8px 11px; font-size: 11px; line-height: 1.5;
+  }
+  #hud .accent { color: #ff8fa3; font-weight: 700; }
+  #hud .ok { color: #7ef29d; }
+  #controls {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 6px; padding: 6px;
+    background: rgba(16, 13, 20, 0.78); backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 14px;
+  }
+  button {
+    background: rgba(255, 255, 255, 0.06); color: #ddd;
+    border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 9px;
+    padding: 8px 12px; font-family: inherit; font-size: 11px; font-weight: 600;
+    cursor: pointer; transition: 0.15s;
+  }
+  button.active { background: #ff6b8b; color: #0d0b0f; border-color: #ff8fa3; }
+  button:active { transform: scale(0.95); }
+  #err {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    padding: 24px; text-align: center; background: #120d14; color: #ff7b7b; font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div id="hud">
+  <div><span class="accent">HAND-WRITTEN .WAT</span> · SIMD128</div>
+  <div id="stat-bin">physics.wasm: loading...</div>
+  <div id="stat-perf">step: <span class="ok">0.00 ms</span> · 60 fps</div>
+  <div id="stat-mesh">520 verts · 2834 springs</div>
+</div>
+
+<div id="controls">
+  <button id="btn-full" class="active">2.5D</button>
+  <button id="btn-norm">NORMALS</button>
+  <button id="btn-wire">WIRE</button>
+  <button id="btn-slap">JIGGLE</button>
+</div>
+
+<div id="err"></div>
+
+<script>
+(async () => {
+  const errBox = document.getElementById('err');
+  const showErr = (msg) => { errBox.style.display = 'flex'; errBox.textContent = msg; };
+
+  const canvas = document.getElementById('gl');
+  const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
+  if (!gl) return showErr('WebGL2 is not supported in this browser.');
+
+  // --- Load hand-written WASM SIMD128 solver ---
+  let wasm, wasmBytes;
+  try {
+    const resp = await fetch('./physics.wasm');
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const buf = await resp.arrayBuffer();
+    wasmBytes = buf.byteLength;
+    const mod = await WebAssembly.instantiate(buf);
+    wasm = mod.instance.exports;
+  } catch (e) {
+    return showErr('Failed to load physics.wasm (SIMD128): ' + e.message);
+  }
+
+  document.getElementById('stat-bin').textContent =
+    `physics.wasm: ${(wasmBytes / 1024).toFixed(2)} KB (${wasmBytes} B)`;
+
+  // --- Linear memory views matching physics.wat SoA layout ---
+  const mem = wasm.memory.buffer;
+  const COLS = 13, ROWS = 20;
+  const THIGH_N = COLS * ROWS; // 260
+  const N = THIGH_N * 2;       // 520 (divisible by 4 for f32x4)
+
+  const posX      = new Float32Array(mem, 0,     N);
+  const posY      = new Float32Array(mem, 2560,  N);
+  const posZ      = new Float32Array(mem, 5120,  N);
+  const oldX      = new Float32Array(mem, 7680,  N);
+  const oldY      = new Float32Array(mem, 10240, N);
+  const oldZ      = new Float32Array(mem, 12800, N);
+  const restX     = new Float32Array(mem, 15360, N);
+  const restY     = new Float32Array(mem, 17920, N);
+  const invMass   = new Float32Array(mem, 20480, N);
+  const stiffHome = new Float32Array(mem, 23040, N);
+  const touches   = new Float32Array(mem, 25600, 32); // 4 slots * 8 floats
+  const cfgI32    = new Int32Array(mem,   25856, 10);
+  const cfgF32    = new Float32Array(mem, 25856, 10);
+  const cDV       = new DataView(mem,     28672);
+
+  // --- Parametric anatomical thigh silhouette ---
+  const smoothstep = (e0, e1, x) => {
+    const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+  const outerAbsX = (v) => 0.62 + 0.115 * Math.exp(-Math.pow((v - 0.18) / 0.28, 2)) - 0.23 * Math.pow(v, 1.45);
+  const innerAbsX = (v) => 0.016 + 0.056 * smoothstep(0.16, 0.66, v) + 0.014 * Math.sin(v * Math.PI);
+
+  const baseZ = new Float32Array(N);
+  const uvArr = new Float32Array(N * 2);
+
+  for (let thigh = 0; thigh < 2; thigh++) {
+    const base = thigh * THIGH_N;
+    for (let r = 0; r < ROWS; r++) {
+      const v = r / (ROWS - 1);
+      const y = 0.88 - v * 1.76;
+      const oX = outerAbsX(v);
+      const iX = innerAbsX(v);
+      const leftX  = thigh === 0 ? -oX : iX;
+      const rightX = thigh === 0 ? -iX : oX;
+      const halfW  = (rightX - leftX) * 0.5;
+
+      for (let c = 0; c < COLS; c++) {
+        const u = c / (COLS - 1); // Always runs left -> right across each thigh
+        const idx = base + r * COLS + c;
+        const x = leftX + u * (rightX - leftX);
+
+        posX[idx] = oldX[idx] = restX[idx] = x;
+        posY[idx] = oldY[idx] = restY[idx] = y;
+        posZ[idx] = oldZ[idx] = 0.0;
+
+        // Cylindrical 2.5D volume profile
+        const xLoc = u * 2.0 - 1.0;
+        baseZ[idx] = halfW * 0.92 * Math.sqrt(Math.max(0.03, 1.0 - 0.93 * xLoc * xLoc));
+        uvArr[idx * 2]     = u;
+        uvArr[idx * 2 + 1] = v;
+
+        // Pin hip top & knee bottom; softest flesh along inner & outer curves
+        if (r === 0 || r === ROWS - 1) {
+          invMass[idx] = 0.0;
+          stiffHome[idx] = 0.2;
+        } else {
+          const edgeDist = Math.abs(xLoc); // 0 near femur axis, 1 at soft sides
+          const endFade  = Math.sin(v * Math.PI);
+          const isInner  = (thigh === 0 && u > 0.5) || (thigh === 1 && u < 0.5);
+          const plush    = isInner ? 1.0 : 0.88;
+          invMass[idx]   = (0.45 + 0.55 * Math.pow(edgeDist, 0.7)) * (0.35 + 0.65 * Math.pow(endFade, 0.5)) * plush;
+          stiffHome[idx] = 0.022 + 0.055 * (1.0 - edgeDist) + 0.03 * (1.0 - endFade);
+        }
+      }
+    }
+  }
+
+  // --- Build PBD spring constraints into WASM memory ---
+  let cCount = 0;
+  const lineEdges = [];
+  const addConstraint = (a, b, stiff, drawWire = false) => {
+    const dx = restX[b] - restX[a];
+    const dy = restY[b] - restY[a];
+    const len = Math.hypot(dx, dy);
+    const ptr = cCount * 16;
+    cDV.setInt32(ptr + 0, a, true);
+    cDV.setInt32(ptr + 4, b, true);
+    cDV.setFloat32(ptr + 8, len, true);
+    cDV.setFloat32(ptr + 12, stiff, true);
+    cCount++;
+    if (drawWire) lineEdges.push(a, b);
+  };
+
+  for (let thigh = 0; thigh < 2; thigh++) {
+    const base = thigh * THIGH_N;
+    const at = (r, c) => base + r * COLS + c;
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const i = at(r, c);
+        if (c + 1 < COLS) addConstraint(i, at(r, c + 1), 0.72, true);      // horizontal
+        if (r + 1 < ROWS) addConstraint(i, at(r + 1, c), 0.72, true);      // vertical
+        if (c + 1 < COLS && r + 1 < ROWS) {
+          addConstraint(i, at(r + 1, c + 1), 0.45, false);                 // shear 1
+          addConstraint(at(r, c + 1), at(r + 1, c), 0.45, false);          // shear 2
+        }
+        if (c + 2 < COLS) addConstraint(i, at(r, c + 2), 0.30, false);     // bend X
+        if (r + 2 < ROWS) addConstraint(i, at(r + 2, c), 0.30, false);     // bend Y
+      }
+      // Cross-section volume tether (outer edge <-> inner edge)
+      addConstraint(at(r, 0), at(r, COLS - 1), 0.20, false);
+    }
+  }
+
+  // Write config block to WASM memory
+  cfgI32[0] = N;
+  cfgI32[1] = cCount;
+  cfgI32[2] = 6;       // PBD substeps
+  cfgF32[3] = 0.90;    // X/Y damping
+  cfgF32[4] = -0.0001; // subtle gravity
+  cfgF32[5] = 0.135;   // Z depth stiffness
+  cfgF32[6] = 0.875;   // Z depth jiggle damping
+  cfgF32[7] = 0.42;    // Poisson volume bulge gain
+  cfgI32[8] = COLS;
+  cfgI32[9] = ROWS;
+
+  document.getElementById('stat-mesh').textContent = `${N} verts · ${cCount} springs`;
+
+  // --- WebGL2 Shaders (2.5D Procedural Skin + SSS + Pressure Flush + Normals/Wire) ---
+  const VS = `#version 300 es
+  in vec3 aPos;
+  in vec3 aNorm;
+  in vec2 aUV;
+  in float aDispZ;
+  uniform vec2 uScale;
+  out vec3 vPos;
+  out vec3 vNorm;
+  out vec2 vUV;
+  out float vDispZ;
+  void main() {
+    vPos = aPos;
+    vNorm = aNorm;
+    vUV = aUV;
+    vDispZ = aDispZ;
+    gl_Position = vec4(aPos.x * uScale.x, aPos.y * uScale.y, 0.0, 1.0);
+  }`;
+
+  const FS = `#version 300 es
+  precision highp float;
+  in vec3 vPos;
+  in vec3 vNorm;
+  in vec2 vUV;
+  in float vDispZ;
+  uniform int uMode;
+  out vec4 outColor;
+
+  float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  }
+
+  void main() {
+    vec3 N = normalize(vNorm);
+    if (uMode == 1) {
+      outColor = vec4(N * 0.5 + 0.5, 1.0);
+      return;
+    }
+    if (uMode == 2) {
+      // Dark silhouette base under wireframe
+      outColor = vec4(0.08, 0.07, 0.10, 1.0);
+      return;
+    }
+
+    vec3 V = vec3(0.0, 0.0, 1.0);
+    vec3 L1 = normalize(vec3(-0.42, 0.55, 0.72));
+    vec3 L2 = normalize(vec3(0.70, -0.18, 0.42));
+
+    float NdotL = dot(N, L1);
+    float wrapDiff = clamp((NdotL + 0.36) / 1.36, 0.0, 1.0);
+    float fillDiff = max(dot(N, L2), 0.0) * 0.24;
+
+    // Subsurface scattering warm terminator band
+    float sss = exp(-pow((NdotL - 0.04) * 3.1, 2.0)) * 0.22;
+
+    // Dual-lobe satin skin specular
+    vec3 H1 = normalize(L1 + V);
+    float specBroad = pow(max(dot(N, H1), 0.0), 14.0) * 0.16;
+    float specTight = pow(max(dot(N, H1), 0.0), 64.0) * 0.13;
+
+    // Fresnel rim light for 2.5D studio silhouette separation
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+
+    // Base warm fair skin tone + subtle pressure blush when indented
+    vec3 skinBase  = vec3(0.95, 0.77, 0.69);
+    vec3 skinDeep  = vec3(0.60, 0.36, 0.32);
+    vec3 sssTint   = vec3(0.98, 0.44, 0.38);
+    vec3 flushTint = vec3(0.95, 0.50, 0.48);
+
+    float indent = clamp(-vDispZ * 1.6, 0.0, 1.0);
+    vec3 albedo = mix(skinBase, flushTint, indent * 0.26);
+
+    // Ambient occlusion: inner thigh cleft + finger dimple shadow + top/bottom vignette
+    float midlineAO = mix(0.68, 1.0, smoothstep(0.015, 0.18, abs(vPos.x)));
+    float dimpleAO  = clamp(1.0 + vDispZ * 0.48, 0.64, 1.06);
+    float cropFade  = smoothstep(0.0, 0.07, vUV.y) * smoothstep(1.0, 0.92, vUV.y);
+    float ao = midlineAO * dimpleAO;
+
+    vec3 col = mix(skinDeep, albedo, wrapDiff * 0.82 + 0.18) * ao;
+    col += albedo * fillDiff * ao;
+    col += sssTint * sss * ao;
+    col += vec3(1.0, 0.94, 0.91) * (specBroad + specTight) * ao;
+    col += vec3(0.98, 0.80, 0.78) * fresnel * 0.22 * midlineAO;
+
+    // Subtle procedural skin micro-grain
+    float grain = (hash(vUV * 420.0) - 0.5) * 0.014;
+    col += grain;
+
+    // Soft studio fade at top/bottom edges
+    col = mix(vec3(0.051, 0.043, 0.059), col, 0.22 + 0.78 * cropFade);
+    outColor = vec4(col, 1.0);
+  }`;
+
+  const WIRE_VS = `#version 300 es
+  in vec3 aPos;
+  uniform vec2 uScale;
+  void main() {
+    gl_Position = vec4(aPos.x * uScale.x, aPos.y * uScale.y, 0.0, 1.0);
+  }`;
+  const WIRE_FS = `#version 300 es
+  precision highp float;
+  out vec4 outColor;
+  void main() { outColor = vec4(0.35, 0.98, 0.72, 0.85); }`;
+
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const makeProg = (vs, fs) => {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  };
+
+  const prog = makeProg(VS, FS);
+  const wireProg = makeProg(WIRE_VS, WIRE_FS);
+
+  // Triangle indices for 2 thighs
+  const triIdx = [];
+  for (let thigh = 0; thigh < 2; thigh++) {
+    const base = thigh * THIGH_N;
+    for (let r = 0; r < ROWS - 1; r++) {
+      for (let c = 0; c < COLS - 1; c++) {
+        const i00 = base + r * COLS + c;
+        const i10 = i00 + 1;
+        const i01 = i00 + COLS;
+        const i11 = i01 + 1;
+        triIdx.push(i00, i01, i10, i10, i01, i11);
+      }
+    }
+  }
+
+  const STRIDE = 9; // x, y, z, nx, ny, nz, u, v, dispZ
+  const vData = new Float32Array(N * STRIDE);
+
+  const vbo = gl.createBuffer();
+  const ibo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(triIdx), gl.STATIC_DRAW);
+
+  const wireIbo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(lineEdges), gl.STATIC_DRAW);
+
+  const locPos   = gl.getAttribLocation(prog, 'aPos');
+  const locNorm  = gl.getAttribLocation(prog, 'aNorm');
+  const locUV    = gl.getAttribLocation(prog, 'aUV');
+  const locDispZ = gl.getAttribLocation(prog, 'aDispZ');
+  const uScale   = gl.getUniformLocation(prog, 'uScale');
+  const uMode    = gl.getUniformLocation(prog, 'uMode');
+  const uWireScale = gl.getUniformLocation(wireProg, 'uScale');
+  const locWirePos = gl.getAttribLocation(wireProg, 'aPos');
+
+  // --- Viewport & aspect-correct world mapping ---
+  let scaleX = 1, scaleY = 1;
+  const resize = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width  = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    const aspect = canvas.width / canvas.height;
+    if (aspect < 0.85) {
+      scaleX = 1.15;
+      scaleY = 1.15 * aspect;
+    } else {
+      scaleY = 0.98;
+      scaleX = 0.98 / aspect;
+    }
+  };
+  window.addEventListener('resize', resize);
+  resize();
+
+  const screenToWorld = (clientX, clientY) => {
+    const ndcX = (clientX / window.innerWidth) * 2 - 1;
+    const ndcY = 1 - (clientY / window.innerHeight) * 2;
+    return [ndcX / scaleX, ndcY / scaleY];
+  };
+
+  // --- Multi-touch / Mouse Input -> WASM Touch Buffer ---
+  const pointers = new Map();
+  canvas.addEventListener('pointerdown', (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+    pointers.set(e.pointerId, { x: wx, y: wy, dx: 0, dy: 0 });
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    const p = pointers.get(e.pointerId);
+    if (!p) return;
+    const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+    p.dx += wx - p.x;
+    p.dy += wy - p.y;
+    p.x = wx;
+    p.y = wy;
+  });
+  const endPointer = (e) => pointers.delete(e.pointerId);
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  // --- UI Controls ---
+  let viewMode = 0; // 0 = 2.5D, 1 = NORMALS, 2 = WIRE
+  const btns = [
+    document.getElementById('btn-full'),
+    document.getElementById('btn-norm'),
+    document.getElementById('btn-wire'),
+  ];
+  btns.forEach((b, i) => b.addEventListener('click', () => {
+    viewMode = i;
+    btns.forEach((x, j) => x.classList.toggle('active', j === i));
+  }));
+  let slapSide = -1;
+  document.getElementById('btn-slap').addEventListener('click', () => {
+    slapSide = -slapSide;
+    wasm.slap_impulse(slapSide * 0.34, 0.08, slapSide * 1.15);
+  });
+
+  // --- Build smooth 2.5D normals from deformed grid + Z-depth ---
+  const zTotal = new Float32Array(N);
+  const updateVertexBuffer = () => {
+    for (let i = 0; i < N; i++) zTotal[i] = baseZ[i] + posZ[i] * 0.36;
+
+    for (let thigh = 0; thigh < 2; thigh++) {
+      const base = thigh * THIGH_N;
+      for (let r = 0; r < ROWS; r++) {
+        const rPrev = r > 0 ? r - 1 : r;
+        const rNext = r < ROWS - 1 ? r + 1 : r;
+        for (let c = 0; c < COLS; c++) {
+          const cPrev = c > 0 ? c - 1 : c;
+          const cNext = c < COLS - 1 ? c + 1 : c;
+          const i  = base + r * COLS + c;
+          const iL = base + r * COLS + cPrev;
+          const iR = base + r * COLS + cNext;
+          const iU = base + rPrev * COLS + c;
+          const iD = base + rNext * COLS + c;
+
+          // Tangents Tu (left->right) and Tv (top->bottom)
+          const tux = posX[iR] - posX[iL];
+          const tuy = posY[iR] - posY[iL];
+          const tuz = zTotal[iR] - zTotal[iL];
+          const tvx = posX[iD] - posX[iU];
+          const tvy = posY[iD] - posY[iU];
+          const tvz = zTotal[iD] - zTotal[iU];
+
+          // Normal = normalize(Tv x Tu) -> points toward +Z camera
+          let nx = tvy * tuz - tvz * tuy;
+          let ny = tvz * tux - tvx * tuz;
+          let nz = tvx * tuy - tvy * tux;
+          const len = Math.hypot(nx, ny, nz) || 1.0;
+
+          const o = i * STRIDE;
+          vData[o + 0] = posX[i];
+          vData[o + 1] = posY[i];
+          vData[o + 2] = zTotal[i];
+          vData[o + 3] = nx / len;
+          vData[o + 4] = ny / len;
+          vData[o + 5] = nz / len;
+          vData[o + 6] = uvArr[i * 2];
+          vData[o + 7] = uvArr[i * 2 + 1];
+          vData[o + 8] = posZ[i];
+        }
+      }
+    }
+  };
+
+  // --- Main loop ---
+  const statPerf = document.getElementById('stat-perf');
+  let stepAccum = 0, frames = 0, lastFpsTime = performance.now();
+
+  const frame = (now) => {
+    // Upload up to 4 simultaneous touches into WASM memory
+    touches.fill(0);
+    let slot = 0;
+    for (const p of pointers.values()) {
+      if (slot >= 4) break;
+      const b = slot * 8;
+      touches[b + 0] = 1.0;  // active
+      touches[b + 1] = p.x;
+      touches[b + 2] = p.y;
+      touches[b + 3] = p.dx;
+      touches[b + 4] = p.dy;
+      touches[b + 5] = 0.25; // finger radius
+      touches[b + 6] = 0.0;
+      touches[b + 7] = 1.0;  // strength
+      p.dx = 0;
+      p.dy = 0;
+      slot++;
+    }
+
+    const t0 = performance.now();
+    wasm.step();
+    stepAccum += performance.now() - t0;
+    frames++;
+
+    if (now - lastFpsTime >= 350) {
+      const avgMs = stepAccum / frames;
+      const fps = Math.round((frames * 1000) / (now - lastFpsTime));
+      statPerf.innerHTML = `step: <span class="ok">${avgMs.toFixed(3)} ms</span> · ${fps} fps`;
+      stepAccum = 0; frames = 0; lastFpsTime = now;
+    }
+
+    updateVertexBuffer();
+
+    gl.clearColor(0.051, 0.043, 0.059, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, vData, gl.DYNAMIC_DRAW);
+
+    // Draw 2.5D surface
+    gl.useProgram(prog);
+    gl.uniform2f(uScale, scaleX, scaleY);
+    gl.uniform1i(uMode, viewMode);
+
+    const B = STRIDE * 4;
+    gl.enableVertexAttribArray(locPos);
+    gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, B, 0);
+    gl.enableVertexAttribArray(locNorm);
+    gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, B, 12);
+    gl.enableVertexAttribArray(locUV);
+    gl.vertexAttribPointer(locUV, 2, gl.FLOAT, false, B, 24);
+    gl.enableVertexAttribArray(locDispZ);
+    gl.vertexAttribPointer(locDispZ, 1, gl.FLOAT, false, B, 32);
+
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.drawElements(gl.TRIANGLES, triIdx.length, gl.UNSIGNED_SHORT, 0);
+
+    // Draw wireframe overlay in WIRE mode
+    if (viewMode === 2) {
+      gl.useProgram(wireProg);
+      gl.uniform2f(uWireScale, scaleX, scaleY);
+      gl.enableVertexAttribArray(locWirePos);
+      gl.vertexAttribPointer(locWirePos, 3, gl.FLOAT, false, B, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
+      gl.drawElements(gl.LINES, lineEdges.length, gl.UNSIGNED_SHORT, 0);
+    }
+
+    requestAnimationFrame(frame);
+  };
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
