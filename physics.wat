@@ -1,1317 +1,1313 @@
 (module
-  ;; 16 pages = 1 MB linear memory (SoA layout, 4096-byte aligned arrays)
-  ;; --- SKIN (N = 896, 16x28 per thigh) ---
-  ;; 0x0000 (0)     : s_pos_x      0x6000 (24576) : s_rest_x
-  ;; 0x1000 (4096)  : s_pos_y      0x7000 (28672) : s_rest_y
-  ;; 0x2000 (8192)  : s_pos_z      0x8000 (32768) : s_inv_mass (-1=border pin, 0=femur bone, >0=flesh)
-  ;; 0x3000 (12288) : s_old_x      0x9000 (36864) : s_stiff_home
-  ;; 0x4000 (16384) : s_old_y      0xA000 (40960) : s_z_scratch
-  ;; 0x5000 (20480) : s_old_z      0xB000 (45056) : s_flush
-  ;; --- STOCKING (M = 768, 16x24 per thigh) ---
-  ;; 0xC000  (49152): c_pos_x      0x12000 (73728): c_inv_mass
-  ;; 0xD000  (53248): c_pos_y      0x13000 (77824): c_u_param
-  ;; 0xE000  (57344): c_pos_z      0x14000 (81920): c_stretch
-  ;; 0xF000  (61440): c_old_x      0x15000 (86016): c_bunch
-  ;; 0x10000 (65536): c_old_y      0x16000 (90112): c_tear
-  ;; 0x11000 (69632): c_old_z      0x17000 (94208): c_run
-  ;; 0x18000 (98304): c_pinch_mask (0..1 pull-away release from leg wrap)
-  ;; --- IO & CONSTRAINTS ---
-  ;; 0x19000 (102400): touches[4] (64B stride)
-  ;; 0x1A000 (106496): config block (24 x 4B)
-  ;; 0x20000 (131072): skin_constraints[] (16B each)
-  ;; 0x40000 (262144): stock_constraints[] (24B each)
-  (memory (export "memory") 16)
+  ;; 20 pages = 1,310,720 B linear memory (v0.5 Shared ABI, 4096B aligned SoA)
+  ;; SKIN (S_N=896, base=0): slot 0..16 = pos_x/y/z, vel_x/y/z, prev_x/y/z,
+  ;;   rest_x/y, inv_mass, stiff_home, z_scratch, flush, pos_z_slow, cuff_mark
+  ;; STOCKING (C_N=768, base=69632): slot 0..16 = pos_x/y/z, vel_x/y/z, prev_x/y/z,
+  ;;   inv_mass, u_param, stretch, bunch, tear, run, pinch_mask, tension
+  ;; IO/QUEUES: 139264 touches[4](64B), 143360 cfg[32](4B), 147456 run_heads[32](32B)
+  ;; CONSTRAINTS: 196608 skin_constraints(24B), 327680 stock_constraints(32B)
+  (memory (export "memory") 20)
+
+  (global $Z    f32 (f32.const 0.0))
+  (global $ONE  f32 (f32.const 1.0))
+  (global $HALF f32 (f32.const 0.5))
+  (global $CFG  i32 (i32.const 143360))
+  (global $CB   i32 (i32.const 69632))
+
+  (global $pending_slap (mut f32) (f32.const 0.0))
+  (global $unzip_on     (mut i32) (i32.const 0))
+  (global $unzip_x      (mut f32) (f32.const 0.0))
+  (global $unzip_y      (mut f32) (f32.const 0.0))
+  (global $unzip_spd    (mut f32) (f32.const 0.0))
+
+  ;; --- Compact Math & Memory Helpers ---
+  (func $ci (param $k i32) (result i32) (i32.load offset=143360 (i32.shl (local.get $k) (i32.const 2))))
+  (func $cf (param $k i32) (result f32) (f32.load offset=143360 (i32.shl (local.get $k) (i32.const 2))))
+  (func $clamp (param $v f32) (param $lo f32) (param $hi f32) (result f32)
+    (f32.min (local.get $hi) (f32.max (local.get $lo) (local.get $v))))
+  (func $hypot2 (param $dx f32) (param $dy f32) (result f32)
+    (f32.sqrt (f32.add (f32.mul (local.get $dx) (local.get $dx)) (f32.mul (local.get $dy) (local.get $dy)))))
+  (func $fall2 (param $d f32) (param $r f32) (result f32)
+    (local $t f32)
+    (local.set $t (f32.max (global.get $Z) (f32.sub (global.get $ONE) (f32.div (f32.abs (local.get $d)) (local.get $r)))))
+    (f32.mul (local.get $t) (local.get $t)))
+  (func $slot (param $p i32) (param $s i32) (result i32)
+    (i32.add (local.get $p) (i32.shl (local.get $s) (i32.const 12))))
+  (func $add_s (param $p i32) (param $s i32) (param $dv f32)
+    (local $a i32)
+    (f32.store (local.tee $a (call $slot (local.get $p) (local.get $s))) (f32.add (f32.load (local.get $a)) (local.get $dv))))
+  (func $add_cap1 (param $a i32) (param $dv f32)
+    (f32.store (local.get $a) (f32.min (global.get $ONE) (f32.add (f32.load (local.get $a)) (local.get $dv)))))
+  (func $max_at (param $a i32) (param $v f32)
+    (f32.store (local.get $a) (f32.max (f32.load (local.get $a)) (local.get $v))))
+  (func $max_s (param $p i32) (param $s i32) (param $v f32)
+    (call $max_at (call $slot (local.get $p) (local.get $s)) (local.get $v)))
+  (func $max_ps (param $s i32) (param $ao i32) (param $bo i32) (param $v f32)
+    (call $max_s (local.get $ao) (local.get $s) (local.get $v))
+    (call $max_s (local.get $bo) (local.get $s) (local.get $v)))
+  (func $lerp_s (param $p i32) (param $s i32) (param $targ f32) (param $k f32)
+    (local $a i32) (local $c f32)
+    (local.set $c (f32.load (local.tee $a (call $slot (local.get $p) (local.get $s)))))
+    (f32.store (local.get $a) (f32.add (local.get $c) (f32.mul (f32.sub (local.get $targ) (local.get $c)) (local.get $k)))))
+  (func $lerp_mem (param $a i32) (param $b i32) (param $t f32) (result f32)
+    (local $va f32)
+    (f32.add (local.tee $va (f32.load (local.get $a))) (f32.mul (f32.sub (f32.load (local.get $b)) (local.get $va)) (local.get $t))))
+  (func $mv3 (param $p i32) (param $k f32) (param $dx f32) (param $dy f32) (param $dz f32)
+    (call $add_s (local.get $p) (i32.const 0) (f32.mul (local.get $k) (local.get $dx)))
+    (call $add_s (local.get $p) (i32.const 1) (f32.mul (local.get $k) (local.get $dy)))
+    (call $add_s (local.get $p) (i32.const 2) (f32.mul (local.get $k) (local.get $dz))))
+  (func $inc_cfg (param $k i32) (result i32)
+    (local $a i32) (local $v i32)
+    (local.set $a (i32.add (global.get $CFG) (i32.shl (local.get $k) (i32.const 2))))
+    (i32.store (local.get $a) (local.tee $v (i32.add (i32.load (local.get $a)) (i32.const 1))))
+    (local.get $v))
+  (func $record_rip (param $mx f32) (param $my f32) (result i32)
+    (f32.store offset=112 (global.get $CFG) (local.get $mx))
+    (f32.store offset=116 (global.get $CFG) (local.get $my))
+    (drop (call $inc_cfg (i32.const 24)))
+    (call $inc_cfg (i32.const 17)))
+  (func $inv1 (param $r f32) (param $h f32) (result v128)
+    (f32x4.splat (f32.div (global.get $ONE) (f32.add (global.get $ONE) (f32.mul (local.get $r) (local.get $h))))))
+  (func $simd_cm (param $v v128) (param $lim f32) (param $m v128) (result v128)
+    (v128.and (f32x4.min (f32x4.splat (local.get $lim)) (f32x4.max (f32x4.splat (f32.neg (local.get $lim))) (local.get $v))) (local.get $m)))
 
   ;; -------------------------------------------------------------------------
-  ;; 1. SIMD128 Skin Verlet: Rigid Femur Bone Core + Hyperelastic Viscoelastic Flesh
+  ;; Exported: Reset async ladder run-heads queue (32 x 32B = 1024B at 147456)
   ;; -------------------------------------------------------------------------
-  (func $verlet_skin_simd
-    (local $off i32)
-    (local $n_bytes i32)
-    (local $damp_v v128)
-    (local $grav_v v128)
-    (local $z_stiff_v v128)
-    (local $z_damp_v v128)
-    (local $zero_v v128)
-    (local $one_v v128)
-    (local $nl_xy v128)
-    (local $k_cap v128)
-    (local $nl_z v128)
-    (local $vmax_xy v128)
-    (local $vmin_xy v128)
-    (local $vmax_z v128)
-    (local $vmin_z v128)
-    (local $z_lo v128)
-    (local $z_hi v128)
-    (local $f_dec v128)
-    (local $f_thr v128)
-    (local $f_gain v128)
-    (local $im v128)
-    (local $im_pos v128)
-    (local $xy_mask v128)
-    (local $z_mask v128)
-    (local $sh v128)
-    (local $px v128)
-    (local $py v128)
-    (local $pz v128)
-    (local $ox v128)
-    (local $oy v128)
-    (local $oz v128)
-    (local $dx v128)
-    (local $dy v128)
-    (local $d2 v128)
-    (local $knl v128)
-    (local $kz v128)
-    (local $v v128)
-    (local $f v128)
-    (local $np v128)
-    (local $fl v128)
+  (func (export "reset_runs")
+    (local $off i32) (local $z v128)
+    (local.set $z (f32x4.splat (global.get $Z)))
+    (loop $next
+      (v128.store offset=147456 (local.get $off) (local.get $z))
+      (br_if $next (i32.lt_u (local.tee $off (i32.add (local.get $off) (i32.const 16))) (i32.const 1024)))
+    )
+    (i32.store offset=120 (global.get $CFG) (i32.const 0))
+  )
 
-    (local.set $n_bytes   (i32.shl (i32.load (i32.const 106496)) (i32.const 2)))
-    (local.set $damp_v    (f32x4.splat (f32.load (i32.const 106508))))
-    (local.set $grav_v    (f32x4.splat (f32.load (i32.const 106512))))
-    (local.set $z_stiff_v (f32x4.splat (f32.load (i32.const 106516))))
-    (local.set $z_damp_v  (f32x4.splat (f32.load (i32.const 106520))))
-    (local.set $zero_v    (f32x4.splat (f32.const 0.0)))
-    (local.set $one_v     (f32x4.splat (f32.const 1.0)))
-    (local.set $nl_xy     (f32x4.splat (f32.const 68.0)))
-    (local.set $k_cap     (f32x4.splat (f32.const 0.45)))
-    (local.set $nl_z      (f32x4.splat (f32.const 4.2)))
-    (local.set $vmax_xy   (f32x4.splat (f32.const 0.048)))
-    (local.set $vmin_xy   (f32x4.splat (f32.const -0.048)))
-    (local.set $vmax_z    (f32x4.splat (f32.const 0.095)))
-    (local.set $vmin_z    (f32x4.splat (f32.const -0.095)))
-    (local.set $z_lo      (f32x4.splat (f32.const -0.52)))
-    (local.set $z_hi      (f32x4.splat (f32.const 0.44)))
-    (local.set $f_dec     (f32x4.splat (f32.const 0.985)))
-    (local.set $f_thr     (f32x4.splat (f32.const 0.14)))
-    (local.set $f_gain    (f32x4.splat (f32.const 0.040)))
-    (local.set $off       (i32.const 0))
-
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $off) (local.get $n_bytes)))
-
-        (local.set $im      (v128.load offset=32768 (local.get $off)))
-        (local.set $im_pos  (f32x4.max (local.get $im) (local.get $zero_v)))
-        ;; Bone (im == 0) & border (im < 0) are locked in XY; Z still cushions over bone!
-        (local.set $xy_mask (f32x4.gt (local.get $im) (local.get $zero_v)))
-        (local.set $z_mask  (f32x4.ge (local.get $im) (local.get $zero_v)))
-        (local.set $sh      (v128.load offset=36864 (local.get $off)))
-
-        (local.set $px (v128.load offset=0     (local.get $off)))
-        (local.set $py (v128.load offset=4096  (local.get $off)))
-        (local.set $ox (v128.load offset=12288 (local.get $off)))
-        (local.set $oy (v128.load offset=16384 (local.get $off)))
-
-        (local.set $dx  (f32x4.sub (v128.load offset=24576 (local.get $off)) (local.get $px)))
-        (local.set $dy  (f32x4.sub (v128.load offset=28672 (local.get $off)) (local.get $py)))
-        (local.set $d2  (f32x4.add (f32x4.mul (local.get $dx) (local.get $dx))
-                                   (f32x4.mul (local.get $dy) (local.get $dy))))
-        (local.set $knl
-          (f32x4.min (local.get $k_cap)
-            (f32x4.mul (local.get $sh)
-              (f32x4.add (local.get $one_v) (f32x4.mul (local.get $d2) (local.get $nl_xy))))))
-
-        ;; X
-        (local.set $v (f32x4.mul (f32x4.sub (local.get $px) (local.get $ox)) (local.get $damp_v)))
-        (local.set $v (f32x4.min (local.get $vmax_xy) (f32x4.max (local.get $vmin_xy) (local.get $v))))
-        (v128.store offset=12288 (local.get $off) (local.get $px))
-        (local.set $f (f32x4.mul (local.get $dx) (local.get $knl)))
-        (local.set $np (f32x4.add (local.get $px) (v128.and (f32x4.add (local.get $v) (f32x4.mul (local.get $f) (local.get $im_pos))) (local.get $xy_mask))))
-        (v128.store offset=0 (local.get $off) (local.get $np))
-
-        ;; Y
-        (local.set $v (f32x4.mul (f32x4.sub (local.get $py) (local.get $oy)) (local.get $damp_v)))
-        (local.set $v (f32x4.min (local.get $vmax_xy) (f32x4.max (local.get $vmin_xy) (local.get $v))))
-        (v128.store offset=16384 (local.get $off) (local.get $py))
-        (local.set $f (f32x4.add (f32x4.mul (local.get $dy) (local.get $knl)) (local.get $grav_v)))
-        (local.set $np (f32x4.add (local.get $py) (v128.and (f32x4.add (local.get $v) (f32x4.mul (local.get $f) (local.get $im_pos))) (local.get $xy_mask))))
-        (v128.store offset=4096 (local.get $off) (local.get $np))
-
-        ;; Z depth (nonlinear muscle/bone stop)
-        (local.set $pz (v128.load offset=8192  (local.get $off)))
-        (local.set $oz (v128.load offset=20480 (local.get $off)))
-        (local.set $v  (f32x4.mul (f32x4.sub (local.get $pz) (local.get $oz)) (local.get $z_damp_v)))
-        (local.set $v  (f32x4.min (local.get $vmax_z) (f32x4.max (local.get $vmin_z) (local.get $v))))
-        (v128.store offset=20480 (local.get $off) (local.get $pz))
-        (local.set $kz
-          (f32x4.min (local.get $k_cap)
-            (f32x4.mul (local.get $z_stiff_v)
-              (f32x4.add (local.get $one_v) (f32x4.mul (f32x4.mul (local.get $pz) (local.get $pz)) (local.get $nl_z))))))
-        (local.set $f  (f32x4.mul (f32x4.neg (local.get $pz)) (local.get $kz)))
-        (local.set $np (f32x4.add (local.get $pz) (v128.and (f32x4.add (local.get $v) (local.get $f)) (local.get $z_mask))))
-        (local.set $np (f32x4.min (local.get $z_hi) (f32x4.max (local.get $z_lo) (local.get $np))))
-        (v128.store offset=8192 (local.get $off) (local.get $np))
-
-        ;; Subtle pressure warmth
-        (local.set $fl (f32x4.mul (v128.load offset=45056 (local.get $off)) (local.get $f_dec)))
-        (local.set $fl (f32x4.add (local.get $fl)
-          (f32x4.mul (f32x4.max (local.get $zero_v) (f32x4.sub (f32x4.neg (local.get $np)) (local.get $f_thr))) (local.get $f_gain))))
-        (v128.store offset=45056 (local.get $off) (f32x4.min (local.get $one_v) (local.get $fl)))
-
-        (local.set $off (i32.add (local.get $off) (i32.const 16)))
-        (br $next)
+  ;; -------------------------------------------------------------------------
+  ;; Spawn or re-energize directional ladder run-head
+  ;; -------------------------------------------------------------------------
+  (func $spawn_run_head (param $th i32) (param $col i32) (param $row i32) (param $dir f32)
+    (local $i i32) (local $ptr i32) (local $best i32) (local $min_e f32) (local $e f32) (local $trf f32)
+    (local.set $trf   (f32.add (f32.convert_i32_s (local.get $row)) (global.get $HALF)))
+    (local.set $best  (i32.const -1))
+    (local.set $min_e (f32.const 99.0))
+    (local.set $ptr   (i32.const 147456))
+    (loop $scan
+      (if (i32.load (local.get $ptr))
+        (then
+          (if (i32.and
+                (i32.and (i32.eq (i32.load offset=4 (local.get $ptr)) (local.get $th))
+                         (i32.eq (i32.load offset=8 (local.get $ptr)) (local.get $col)))
+                (i32.and (f32.eq (f32.load offset=16 (local.get $ptr)) (local.get $dir))
+                         (f32.le (f32.abs (f32.sub (f32.load offset=12 (local.get $ptr)) (local.get $trf))) (f32.const 2.5))))
+            (then
+              (call $max_at (i32.add (local.get $ptr) (i32.const 20)) (f32.const 6.5))
+              (call $max_at (i32.add (local.get $ptr) (i32.const 24)) (f32.const 0.88))
+              (return)
+            )
+          )
+          (if (f32.lt (local.tee $e (f32.load offset=24 (local.get $ptr))) (local.get $min_e))
+            (then (local.set $min_e (local.get $e)) (local.set $best (local.get $ptr)))
+          )
+        )
+        (else
+          (if (f32.gt (local.get $min_e) (f32.const -1.0))
+            (then (local.set $min_e (f32.const -2.0)) (local.set $best (local.get $ptr)))
+          )
+        )
+      )
+      (local.set $ptr (i32.add (local.get $ptr) (i32.const 32)))
+      (br_if $scan (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 32)))
+    )
+    (if (i32.ge_s (local.get $best) (i32.const 0))
+      (then
+        (i32.store offset=0  (local.get $best) (i32.const 1))
+        (i32.store offset=4  (local.get $best) (local.get $th))
+        (i32.store offset=8  (local.get $best) (local.get $col))
+        (f32.store offset=12 (local.get $best) (local.get $trf))
+        (f32.store offset=16 (local.get $best) (local.get $dir))
+        (f32.store offset=20 (local.get $best) (f32.const 5.5))
+        (f32.store offset=24 (local.get $best) (f32.const 0.85))
+        (i32.store offset=28 (local.get $best) (local.get $row))
       )
     )
   )
 
+  (func $spawn_run_pair (param $v i32)
+    (local $cols i32) (local $th_n i32) (local $th i32) (local $rem i32) (local $r i32) (local $c i32)
+    (local.set $cols (call $ci (i32.const 12)))
+    (local.set $th_n (i32.mul (local.get $cols) (call $ci (i32.const 13))))
+    (local.set $th   (i32.div_u (local.get $v) (local.get $th_n)))
+    (local.set $rem  (i32.rem_u (local.get $v) (local.get $th_n)))
+    (local.set $r    (i32.div_u (local.get $rem) (local.get $cols)))
+    (local.set $c    (i32.rem_u (local.get $rem) (local.get $cols)))
+    (call $spawn_run_head (local.get $th) (local.get $c) (local.get $r) (f32.const -1.0))
+    (call $spawn_run_head (local.get $th) (local.get $c) (local.get $r) (global.get $ONE))
+  )
+
   ;; -------------------------------------------------------------------------
-  ;; 2. SIMD128 Stocking Verlet + Pinch Mask / Stretch / Bunch Decay
+  ;; 1. SIMD128 XPBD Skin Predict + Viscoelastic Creep & Cuff Mark Decay
   ;; -------------------------------------------------------------------------
-  (func $verlet_stocking_simd
-    (local $off i32)
-    (local $n_bytes i32)
-    (local $damp_xy v128)
-    (local $damp_z v128)
-    (local $zero_v v128)
-    (local $vmax v128)
-    (local $vmin v128)
-    (local $s_dec v128)
-    (local $b_dec v128)
-    (local $m_dec v128)
-    (local $im v128)
-    (local $mask v128)
-    (local $p v128)
-    (local $o v128)
-    (local $v v128)
+  (func $pred_sxy (param $p i32) (param $pos v128) (param $a v128) (param $id v128) (param $hv v128) (param $m v128)
+    (v128.store (local.get $p)
+      (f32x4.add (local.get $pos) (f32x4.mul
+        (call $simd_cm (f32x4.add (f32x4.mul (v128.load offset=12288 (local.get $p)) (local.get $id))
+                                  (f32x4.mul (local.get $a) (local.get $hv))) (f32.const 3.2) (local.get $m))
+        (local.get $hv))))
+  )
 
-    (local.set $n_bytes (i32.shl (i32.load (i32.const 106536)) (i32.const 2)))
-    (local.set $damp_xy (f32x4.splat (f32.load (i32.const 106552))))
-    (local.set $damp_z  (f32x4.splat (f32.const 0.78)))
-    (local.set $zero_v  (f32x4.splat (f32.const 0.0)))
-    (local.set $vmax    (f32x4.splat (f32.const 0.08)))
-    (local.set $vmin    (f32x4.splat (f32.const -0.08)))
-    (local.set $s_dec   (f32x4.splat (f32.const 0.65)))
-    (local.set $b_dec   (f32x4.splat (f32.const 0.80)))
-    ;; Pinch mask decays smoothly when finger releases -> snappy elastic recoil back onto leg!
-    (local.set $m_dec   (f32x4.splat (f32.const 0.82)))
-    (local.set $off     (i32.const 0))
+  (func $predict_skin_simd (param $h f32)
+    (local $off i32) (local $end i32)
+    (local $hv v128) (local $idxy v128) (local $idz v128) (local $grav v128) (local $zst v128)
+    (local $zv v128) (local $ov v128) (local $fdec v128) (local $fg v128) (local $schg v128) (local $srel v128) (local $mrel v128)
+    (local $im v128) (local $imp v128) (local $xym v128) (local $zm v128)
+    (local $px v128) (local $py v128) (local $pz v128) (local $dx v128) (local $dy v128) (local $knl v128) (local $zs v128)
 
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $off) (local.get $n_bytes)))
+    (local.set $end  (i32.shl (call $ci (i32.const 0)) (i32.const 2)))
+    (local.set $hv   (f32x4.splat (local.get $h)))
+    (local.set $idxy (call $inv1 (call $cf (i32.const 3)) (local.get $h)))
+    (local.set $idz  (call $inv1 (call $cf (i32.const 6)) (local.get $h)))
+    (local.set $grav (f32x4.splat (call $cf (i32.const 4))))
+    (local.set $zst  (f32x4.splat (call $cf (i32.const 5))))
+    (local.set $zv   (f32x4.splat (global.get $Z)))
+    (local.set $ov   (f32x4.splat (global.get $ONE)))
+    (local.set $fdec (call $inv1 (f32.const 0.91) (local.get $h)))
+    (local.set $fg   (f32x4.splat (f32.mul (f32.const 2.4) (local.get $h))))
+    (local.set $schg (f32x4.splat (f32.div (local.get $h) (f32.add (f32.const 0.55) (local.get $h)))))
+    (local.set $srel (call $inv1 (f32.const 0.3333333) (local.get $h)))
+    (local.set $mrel (call $inv1 (f32.const 0.2941176) (local.get $h)))
 
-        (local.set $im   (v128.load offset=73728 (local.get $off)))
-        (local.set $mask (f32x4.gt (local.get $im) (local.get $zero_v)))
+    (loop $next
+      (local.set $im  (v128.load offset=45056 (local.get $off)))
+      (local.set $imp (f32x4.max (local.get $im) (local.get $zv)))
+      (local.set $xym (f32x4.gt  (local.get $im) (local.get $zv)))
+      (local.set $zm  (f32x4.ge  (local.get $im) (local.get $zv)))
 
-        ;; X
-        (local.set $p (v128.load offset=49152 (local.get $off)))
-        (local.set $o (v128.load offset=61440 (local.get $off)))
-        (local.set $v (f32x4.mul (f32x4.sub (local.get $p) (local.get $o)) (local.get $damp_xy)))
-        (local.set $v (f32x4.min (local.get $vmax) (f32x4.max (local.get $vmin) (local.get $v))))
-        (v128.store offset=61440 (local.get $off) (local.get $p))
-        (v128.store offset=49152 (local.get $off) (f32x4.add (local.get $p) (v128.and (local.get $v) (local.get $mask))))
+      (v128.store offset=24576 (local.get $off) (local.tee $px (v128.load offset=0    (local.get $off))))
+      (v128.store offset=28672 (local.get $off) (local.tee $py (v128.load offset=4096 (local.get $off))))
+      (v128.store offset=32768 (local.get $off) (local.tee $pz (v128.load offset=8192 (local.get $off))))
 
-        ;; Y
-        (local.set $p (v128.load offset=53248 (local.get $off)))
-        (local.set $o (v128.load offset=65536 (local.get $off)))
-        (local.set $v (f32x4.mul (f32x4.sub (local.get $p) (local.get $o)) (local.get $damp_xy)))
-        (local.set $v (f32x4.min (local.get $vmax) (f32x4.max (local.get $vmin) (local.get $v))))
-        (v128.store offset=65536 (local.get $off) (local.get $p))
-        (v128.store offset=53248 (local.get $off) (f32x4.add (local.get $p) (v128.and (local.get $v) (local.get $mask))))
+      (local.set $dx (f32x4.sub (v128.load offset=36864 (local.get $off)) (local.get $px)))
+      (local.set $dy (f32x4.sub (v128.load offset=40960 (local.get $off)) (local.get $py)))
+      (local.set $knl
+        (f32x4.min (f32x4.splat (f32.const 1620.0))
+          (f32x4.mul (v128.load offset=49152 (local.get $off))
+            (f32x4.add (local.get $ov)
+              (f32x4.mul (f32x4.add (f32x4.mul (local.get $dx) (local.get $dx)) (f32x4.mul (local.get $dy) (local.get $dy)))
+                         (f32x4.splat (f32.const 68.0)))))))
 
-        ;; Z
-        (local.set $p (v128.load offset=57344 (local.get $off)))
-        (local.set $o (v128.load offset=69632 (local.get $off)))
-        (local.set $v (f32x4.mul (f32x4.sub (local.get $p) (local.get $o)) (local.get $damp_z)))
-        (local.set $v (f32x4.min (local.get $vmax) (f32x4.max (local.get $vmin) (local.get $v))))
-        (v128.store offset=69632 (local.get $off) (local.get $p))
-        (v128.store offset=57344 (local.get $off) (f32x4.add (local.get $p) (v128.and (local.get $v) (local.get $mask))))
+      (call $pred_sxy (local.get $off) (local.get $px)
+        (f32x4.mul (f32x4.mul (local.get $dx) (local.get $knl)) (local.get $imp)) (local.get $idxy) (local.get $hv) (local.get $xym))
+      (call $pred_sxy (i32.add (local.get $off) (i32.const 4096)) (local.get $py)
+        (f32x4.mul (f32x4.add (f32x4.mul (local.get $dy) (local.get $knl)) (local.get $grav)) (local.get $imp)) (local.get $idxy) (local.get $hv) (local.get $xym))
 
-        (v128.store offset=81920 (local.get $off) (f32x4.mul (v128.load offset=81920 (local.get $off)) (local.get $s_dec)))
-        (v128.store offset=86016 (local.get $off) (f32x4.mul (v128.load offset=86016 (local.get $off)) (local.get $b_dec)))
-        (v128.store offset=98304 (local.get $off) (f32x4.mul (v128.load offset=98304 (local.get $off)) (local.get $m_dec)))
+      (local.set $knl (f32x4.min (f32x4.splat (f32.const 1800.0))
+        (f32x4.mul (local.get $zst) (f32x4.add (local.get $ov) (f32x4.mul (f32x4.mul (local.get $pz) (local.get $pz)) (f32x4.splat (f32.const 4.2)))))))
+      (v128.store offset=8192 (local.get $off)
+        (local.tee $pz (f32x4.min (f32x4.splat (f32.const 0.44)) (f32x4.max (f32x4.splat (f32.const -0.52))
+          (f32x4.add (local.get $pz) (f32x4.mul
+            (call $simd_cm (f32x4.add (f32x4.mul (v128.load offset=20480 (local.get $off)) (local.get $idz))
+              (f32x4.mul (f32x4.mul (f32x4.neg (local.get $pz)) (local.get $knl)) (local.get $hv))) (f32.const 6.0) (local.get $zm))
+            (local.get $hv)))))))
 
-        (local.set $off (i32.add (local.get $off) (i32.const 16)))
-        (br $next)
-      )
+      (v128.store offset=57344 (local.get $off)
+        (f32x4.min (local.get $ov)
+          (f32x4.add (f32x4.mul (v128.load offset=57344 (local.get $off)) (local.get $fdec))
+                     (f32x4.mul (f32x4.max (local.get $zv) (f32x4.sub (f32x4.neg (local.get $pz)) (f32x4.splat (f32.const 0.14)))) (local.get $fg)))))
+
+      (local.set $zs (v128.load offset=61440 (local.get $off)))
+      (v128.store offset=61440 (local.get $off)
+        (v128.and
+          (f32x4.min
+            (f32x4.add (local.get $zs) (f32x4.mul (f32x4.sub
+              (v128.and (f32x4.max (f32x4.splat (f32.const -0.22)) (f32x4.min (local.get $zv) (f32x4.mul (local.get $pz) (f32x4.splat (f32.const 0.55)))))
+                        (f32x4.lt (local.get $pz) (f32x4.splat (f32.const -0.025))))
+              (local.get $zs)) (local.get $schg)))
+            (f32x4.mul (local.get $zs) (local.get $srel)))
+          (local.get $zm)))
+
+      (v128.store offset=65536 (local.get $off) (f32x4.mul (v128.load offset=65536 (local.get $off)) (local.get $mrel)))
+      (br_if $next (i32.lt_u (local.tee $off (i32.add (local.get $off) (i32.const 16))) (local.get $end)))
     )
   )
 
   ;; -------------------------------------------------------------------------
-  ;; 3. Multi-Touch: Mode 0 = Press Flesh (SIMD), Mode 1 = Persistent Pinch / Pull-Away / Fold
+  ;; 2. SIMD128 XPBD Stocking Predict + Field Decays
   ;; -------------------------------------------------------------------------
-  (func $apply_touches
-    (local $t i32)
-    (local $t_ptr i32)
-    (local $mode f32)
-    (local $off i32)
-    (local $n_bytes i32)
-    (local $c_n i32)
-    (local $st_cols i32)
-    (local $st_rows i32)
-    (local $st_thigh_n i32)
-    (local $tx f32)
-    (local $ty f32)
-    (local $dx f32)
-    (local $dy f32)
-    (local $rad f32)
-    (local $str f32)
-    (local $grab_idx i32)
-    (local $slide_r f32)
-    ;; Pinch cluster vars
-    (local $g_thigh i32)
-    (local $g_rem i32)
-    (local $gr i32)
-    (local $gc i32)
-    (local $g_base i32)
-    (local $r i32)
-    (local $c i32)
-    (local $idx i32)
-    (local $dr_f f32)
-    (local $dc_f f32)
-    (local $gdist f32)
-    (local $adr f32)
-    (local $im_s f32)
-    (local $tear_s f32)
-    (local $w f32)
-    (local $w_free f32)
-    (local $tpx f32)
-    (local $tpy f32)
-    (local $cur_x f32)
-    (local $cur_y f32)
-    (local $dy_c f32)
-    ;; SIMD press vars
-    (local $tx_v v128)
-    (local $ty_v v128)
-    (local $dx_v v128)
-    (local $dy_v v128)
-    (local $inv_rad_v v128)
-    (local $str_v v128)
-    (local $zero_v v128)
-    (local $one_v v128)
-    (local $eps_v v128)
-    (local $bone_z_min v128)
-    (local $drag_k v128)
-    (local $push_k v128)
-    (local $poke_k v128)
-    (local $ring_c v128)
-    (local $ring_iw v128)
-    (local $ring_k v128)
-    (local $roll_k v128)
-    (local $px v128)
-    (local $py v128)
-    (local $pz v128)
-    (local $im v128)
-    (local $im_xy v128)
-    (local $im_z v128)
-    (local $rx_v v128)
-    (local $ry_v v128)
-    (local $dist v128)
-    (local $u v128)
-    (local $t1_v v128)
-    (local $w_v v128)
-    (local $w_xy v128)
-    (local $w_z v128)
-    (local $push v128)
-    (local $rt v128)
-    (local $fwd v128)
+  (func $pred_ax (param $p i32) (param $id v128) (param $hv v128) (param $m v128)
+    (local $pos v128)
+    (v128.store offset=24576 (local.get $p) (local.tee $pos (v128.load (local.get $p))))
+    (v128.store (local.get $p) (f32x4.add (local.get $pos)
+      (f32x4.mul (call $simd_cm (f32x4.mul (v128.load offset=12288 (local.get $p)) (local.get $id)) (f32.const 6.0) (local.get $m)) (local.get $hv))))
+  )
 
-    (local.set $n_bytes    (i32.shl (i32.load (i32.const 106496)) (i32.const 2)))
-    (local.set $c_n        (i32.load (i32.const 106536)))
-    (local.set $st_cols    (i32.load (i32.const 106544)))
-    (local.set $st_rows    (i32.load (i32.const 106548)))
-    (local.set $st_thigh_n (i32.mul (local.get $st_cols) (local.get $st_rows)))
+  (func $predict_stocking_simd (param $h f32)
+    (local $p i32) (local $end i32) (local $hv v128) (local $idxy v128) (local $idz v128)
+    (local $zv v128) (local $sd v128) (local $bd v128) (local $md v128) (local $m v128)
+    (local.set $p    (global.get $CB))
+    (local.set $end  (i32.add (global.get $CB) (i32.shl (call $ci (i32.const 10)) (i32.const 2))))
+    (local.set $hv   (f32x4.splat (local.get $h)))
+    (local.set $idxy (call $inv1 (call $cf (i32.const 14)) (local.get $h)))
+    (local.set $idz  (call $inv1 (f32.const 15.0) (local.get $h)))
+    (local.set $zv   (f32x4.splat (global.get $Z)))
+    (local.set $sd   (call $inv1 (f32.const 26.0) (local.get $h)))
+    (local.set $bd   (call $inv1 (f32.const 13.5) (local.get $h)))
+    (local.set $md   (call $inv1 (f32.const 12.0) (local.get $h)))
+    (loop $next
+      (local.set $m (f32x4.gt (v128.load offset=36864 (local.get $p)) (local.get $zv)))
+      (call $pred_ax (local.get $p)                            (local.get $idxy) (local.get $hv) (local.get $m))
+      (call $pred_ax (i32.add (local.get $p) (i32.const 4096)) (local.get $idxy) (local.get $hv) (local.get $m))
+      (call $pred_ax (i32.add (local.get $p) (i32.const 8192)) (local.get $idz)  (local.get $hv) (local.get $m))
+      (v128.store offset=45056 (local.get $p) (f32x4.mul (v128.load offset=45056 (local.get $p)) (local.get $sd)))
+      (v128.store offset=49152 (local.get $p) (f32x4.mul (v128.load offset=49152 (local.get $p)) (local.get $bd)))
+      (v128.store offset=61440 (local.get $p) (f32x4.mul (v128.load offset=61440 (local.get $p)) (local.get $md)))
+      (br_if $next (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 16))) (local.get $end)))
+    )
+  )
 
-    (local.set $zero_v     (f32x4.splat (f32.const 0.0)))
-    (local.set $one_v      (f32x4.splat (f32.const 1.0)))
-    (local.set $eps_v      (f32x4.splat (f32.const 0.0001)))
-    (local.set $bone_z_min (f32x4.splat (f32.const 0.28)))
-    (local.set $drag_k     (f32x4.splat (f32.const 0.65)))
-    (local.set $push_k     (f32x4.splat (f32.const 0.022)))
-    (local.set $poke_k     (f32x4.splat (f32.const 0.072)))
-    (local.set $ring_c     (f32x4.splat (f32.const 1.06)))
-    (local.set $ring_iw    (f32x4.splat (f32.const 1.55)))
-    (local.set $ring_k     (f32x4.splat (f32.const 0.026)))
-    (local.set $roll_k     (f32x4.splat (f32.const 0.42)))
+  ;; -------------------------------------------------------------------------
+  ;; 3. Pre-Step Continuous Edge-Unzipping Detector & Touch Friction
+  ;; -------------------------------------------------------------------------
+  (func $check_edge_unzip (param $dt f32)
+    (local $t i32) (local $tp i32) (local $tx f32) (local $ty f32) (local $dy f32)
+    (local $mlen f32) (local $spd f32) (local $i i32) (local $c_n i32) (local $p i32)
+    (local $d f32) (local $bv i32) (local $bd f32) (local $cols i32) (local $th_n i32) (local $rem i32)
 
-    (local.set $t (i32.const 0))
-    (block $t_done
-      (loop $t_loop
-        (br_if $t_done (i32.ge_u (local.get $t) (i32.const 4)))
-        (local.set $t_ptr (i32.add (i32.const 102400) (i32.shl (local.get $t) (i32.const 6))))
+    (global.set $unzip_on (i32.const 0))
+    (local.set $c_n  (call $ci (i32.const 10)))
+    (local.set $cols (call $ci (i32.const 12)))
+    (local.set $th_n (i32.mul (local.get $cols) (call $ci (i32.const 13))))
+    (local.set $tp   (i32.const 139264))
 
-        (if (f32.gt (f32.load offset=0 (local.get $t_ptr)) (f32.const 0.5))
-          (then
-            (local.set $tx       (f32.load offset=4  (local.get $t_ptr)))
-            (local.set $ty       (f32.load offset=8  (local.get $t_ptr)))
-            (local.set $dx       (f32.load offset=12 (local.get $t_ptr)))
-            (local.set $dy       (f32.load offset=16 (local.get $t_ptr)))
-            (local.set $rad      (f32.load offset=20 (local.get $t_ptr)))
-            (local.set $mode     (f32.load offset=24 (local.get $t_ptr)))
-            (local.set $grab_idx (i32.load offset=28 (local.get $t_ptr)))
-            (local.set $slide_r  (f32.load offset=32 (local.get $t_ptr)))
-            (local.set $str      (f32.load offset=36 (local.get $t_ptr)))
+    (loop $t_loop
+      (if (f32.gt (f32.load (local.get $tp)) (global.get $HALF))
+        (then
+          (local.set $tx   (f32.load offset=4  (local.get $tp)))
+          (local.set $ty   (f32.load offset=8  (local.get $tp)))
+          (local.set $dy   (f32.load offset=16 (local.get $tp)))
+          (local.set $mlen (call $hypot2 (f32.load offset=12 (local.get $tp)) (local.get $dy)))
+          (local.set $spd  (f32.div (local.get $mlen) (local.get $dt)))
 
-            (if (f32.lt (local.get $mode) (f32.const 0.5))
-              (then
-                ;; === MODE 0: PRESS / SQUISH SOFT TISSUE AGAINST RIGID FEMUR ===
-                (local.set $tx_v      (f32x4.splat (local.get $tx)))
-                (local.set $ty_v      (f32x4.splat (local.get $ty)))
-                (local.set $dx_v      (f32x4.splat (local.get $dx)))
-                (local.set $dy_v      (f32x4.splat (local.get $dy)))
-                (local.set $inv_rad_v (f32x4.splat (f32.div (f32.const 1.0) (local.get $rad))))
-                (local.set $str_v     (f32x4.splat (local.get $str)))
+          (if (f32.gt (local.get $spd) (f32.const 0.05))
+            (then (call $max_at (i32.const 143468)
+              (f32.min (global.get $ONE) (f32.mul (local.get $spd)
+                (select (f32.const 0.36) (f32.const 0.22) (f32.ge (f32.load offset=24 (local.get $tp)) (global.get $HALF)))))))
+          )
 
-                (local.set $off (i32.const 0))
-                (block $v_done
-                  (loop $v_loop
-                    (br_if $v_done (i32.ge_u (local.get $off) (local.get $n_bytes)))
-
-                    (local.set $im    (v128.load offset=32768 (local.get $off)))
-                    (local.set $im_xy (f32x4.max (local.get $im) (local.get $zero_v)))
-                    (local.set $im_z  (v128.and (f32x4.max (local.get $im) (local.get $bone_z_min))
-                                                (f32x4.ge (local.get $im) (local.get $zero_v))))
-
-                    (local.set $px (v128.load offset=0    (local.get $off)))
-                    (local.set $py (v128.load offset=4096 (local.get $off)))
-                    (local.set $pz (v128.load offset=8192 (local.get $off)))
-
-                    (local.set $rx_v (f32x4.sub (local.get $px) (local.get $tx_v)))
-                    (local.set $ry_v (f32x4.sub (local.get $py) (local.get $ty_v)))
-                    (local.set $dist
-                      (f32x4.sqrt
-                        (f32x4.add
-                          (f32x4.add (f32x4.mul (local.get $rx_v) (local.get $rx_v))
-                                     (f32x4.mul (local.get $ry_v) (local.get $ry_v)))
-                          (local.get $eps_v))))
-                    (local.set $u    (f32x4.mul (local.get $dist) (local.get $inv_rad_v)))
-                    (local.set $t1_v (f32x4.max (local.get $zero_v) (f32x4.sub (local.get $one_v) (local.get $u))))
-                    (local.set $w_v  (f32x4.mul (local.get $t1_v) (local.get $t1_v)))
-                    (local.set $w_xy (f32x4.mul (local.get $w_v) (local.get $im_xy)))
-                    (local.set $w_z  (f32x4.mul (local.get $w_v) (local.get $im_z)))
-
-                    (local.set $push
-                      (f32x4.div
-                        (f32x4.mul (f32x4.mul (local.get $w_xy) (local.get $t1_v))
-                                   (f32x4.mul (local.get $push_k) (local.get $str_v)))
-                        (local.get $dist)))
-
-                    (local.set $px
-                      (f32x4.add
-                        (f32x4.add (local.get $px) (f32x4.mul (local.get $dx_v) (f32x4.mul (local.get $w_xy) (local.get $drag_k))))
-                        (f32x4.mul (local.get $rx_v) (local.get $push))))
-                    (local.set $py
-                      (f32x4.add
-                        (f32x4.add (local.get $py) (f32x4.mul (local.get $dy_v) (f32x4.mul (local.get $w_xy) (local.get $drag_k))))
-                        (f32x4.mul (local.get $ry_v) (local.get $push))))
-
-                    (local.set $pz
-                      (f32x4.sub (local.get $pz)
-                                 (f32x4.mul (local.get $w_z) (f32x4.mul (local.get $poke_k) (local.get $str_v)))))
-
-                    (local.set $rt
-                      (f32x4.max (local.get $zero_v)
-                        (f32x4.sub (local.get $one_v)
-                          (f32x4.mul (f32x4.abs (f32x4.sub (local.get $u) (local.get $ring_c)))
-                                     (local.get $ring_iw)))))
-                    (local.set $fwd
-                      (f32x4.max (local.get $zero_v)
-                        (f32x4.div
-                          (f32x4.add (f32x4.mul (local.get $rx_v) (local.get $dx_v))
-                                     (f32x4.mul (local.get $ry_v) (local.get $dy_v)))
-                          (local.get $dist))))
-                    (local.set $pz
-                      (f32x4.add (local.get $pz)
-                        (f32x4.mul (f32x4.mul (f32x4.mul (local.get $rt) (local.get $rt)) (local.get $im_z))
-                                   (f32x4.add (f32x4.mul (local.get $ring_k) (local.get $str_v))
-                                              (f32x4.mul (local.get $fwd) (local.get $roll_k))))))
-
-                    (v128.store offset=0    (local.get $off) (local.get $px))
-                    (v128.store offset=4096 (local.get $off) (local.get $py))
-                    (v128.store offset=8192 (local.get $off) (local.get $pz))
-
-                    (local.set $off (i32.add (local.get $off) (i32.const 16)))
-                    (br $v_loop)
+          (if (i32.and (f32.ge (f32.load offset=24 (local.get $tp)) (global.get $HALF))
+                (i32.or (f32.gt (local.get $mlen) (f32.const 0.002))
+                  (i32.or (f32.gt (local.get $spd) (f32.const 0.10))
+                    (i32.and (f32.gt (f32.load offset=40 (local.get $tp)) (global.get $HALF)) (f32.gt (local.get $spd) (f32.const 0.03))))))
+            (then
+              (local.set $bv (i32.const -1))
+              (local.set $bd (f32.const 0.16))
+              (local.set $i  (i32.const 0))
+              (local.set $p  (global.get $CB))
+              (loop $vl
+                (if (i32.or (f32.gt (f32.load offset=53248 (local.get $p)) (f32.const 0.22))
+                            (f32.gt (f32.load offset=57344 (local.get $p)) (f32.const 0.25)))
+                  (then
+                    (if (f32.lt (local.tee $d (call $hypot2 (f32.sub (f32.load (local.get $p)) (local.get $tx))
+                                                            (f32.sub (f32.load offset=4096 (local.get $p)) (local.get $ty)))) (local.get $bd))
+                      (then (local.set $bd (local.get $d)) (local.set $bv (local.get $i)))
+                    )
+                  )
+                )
+                (local.set $p (i32.add (local.get $p) (i32.const 4)))
+                (br_if $vl (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $c_n)))
+              )
+              (if (i32.ge_s (local.get $bv) (i32.const 0))
+                (then
+                  (global.set $unzip_on  (i32.const 1))
+                  (global.set $unzip_x   (local.get $tx))
+                  (global.set $unzip_y   (local.get $ty))
+                  (global.set $unzip_spd (local.get $spd))
+                  (f32.store offset=112 (global.get $CFG) (local.get $tx))
+                  (f32.store offset=116 (global.get $CFG) (local.get $ty))
+                  (local.set $rem (i32.rem_u (local.get $bv) (local.get $th_n)))
+                  (if (f32.gt (f32.abs (local.get $dy)) (f32.const 0.001))
+                    (then (call $spawn_run_head (i32.div_u (local.get $bv) (local.get $th_n))
+                            (i32.rem_u (local.get $rem) (local.get $cols)) (i32.div_u (local.get $rem) (local.get $cols))
+                            (select (global.get $ONE) (f32.const -1.0) (f32.lt (local.get $dy) (global.get $Z)))))
+                    (else (call $spawn_run_pair (local.get $bv)))
                   )
                 )
               )
-              (else
-                ;; === MODE 1: PERSISTENT PINCH (PULL FAR OFF LEG OR SLIDE INTO FOLDS) ===
-                (if (i32.and (i32.ge_s (local.get $grab_idx) (i32.const 0))
-                             (i32.lt_s (local.get $grab_idx) (local.get $c_n)))
-                  (then
-                    (local.set $g_thigh (i32.div_u (local.get $grab_idx) (local.get $st_thigh_n)))
-                    (local.set $g_rem   (i32.rem_u (local.get $grab_idx) (local.get $st_thigh_n)))
-                    (local.set $gr      (i32.div_u (local.get $g_rem) (local.get $st_cols)))
-                    (local.set $gc      (i32.rem_u (local.get $g_rem) (local.get $st_cols)))
-                    (local.set $g_base  (i32.mul (local.get $g_thigh) (local.get $st_thigh_n)))
-                    (local.set $dy_c    (f32.min (f32.const 0.085) (f32.max (f32.const -0.085) (local.get $dy))))
+            )
+          )
+        )
+      )
+      (local.set $tp (i32.add (local.get $tp) (i32.const 64)))
+      (br_if $t_loop (i32.lt_u (local.tee $t (i32.add (local.get $t) (i32.const 1))) (i32.const 4)))
+    )
+  )
 
-                    (local.set $r (i32.const 0))
-                    (block $pr_done
-                      (loop $pr_loop
-                        (br_if $pr_done (i32.ge_u (local.get $r) (local.get $st_rows)))
-                        (local.set $dr_f (f32.convert_i32_s (i32.sub (local.get $r) (local.get $gr))))
-                        (local.set $adr  (f32.abs (local.get $dr_f)))
+  ;; -------------------------------------------------------------------------
+  ;; 4. Multi-Touch (FPS-Independent): Mode 0 Press (SIMD), Mode 1 Pinch + Unzip
+  ;; -------------------------------------------------------------------------
+  (func $apply_touches (param $h2 f32) (param $inv_h2 f32) (param $dt f32) (param $inv_sub f32)
+    (local $t i32) (local $tp i32) (local $off i32) (local $s_end i32) (local $c_n i32)
+    (local $cols i32) (local $rows i32) (local $th_n i32)
+    (local $tx f32) (local $ty f32) (local $dx f32) (local $dy f32) (local $str f32)
+    (local $grab i32) (local $slide_r f32) (local $gr i32) (local $gc i32) (local $g_base i32)
+    (local $r i32) (local $c i32) (local $p i32)
+    (local $dr_f f32) (local $dc_f f32) (local $gdist f32) (local $w f32) (local $fac f32)
+    (local $tpx f32) (local $dy_sub f32) (local $pin_k f32) (local $pin_kz f32) (local $rx_s f32) (local $d_s f32)
+    (local $tx_v v128) (local $ty_v v128) (local $dx_v v128) (local $dy_v v128)
+    (local $vx_v v128) (local $vy_v v128) (local $irad v128) (local $str_v v128)
+    (local $zv v128) (local $ov v128) (local $push_k v128) (local $poke_k v128) (local $ring_k v128) (local $roll_k v128)
+    (local $px v128) (local $py v128) (local $im v128) (local $im_z v128)
+    (local $rx_v v128) (local $ry_v v128) (local $dist v128) (local $u v128) (local $t1 v128) (local $wv v128) (local $wxy v128) (local $rt v128)
 
+    (local.set $s_end  (i32.shl (call $ci (i32.const 0)) (i32.const 2)))
+    (local.set $c_n    (call $ci (i32.const 10)))
+    (local.set $cols   (call $ci (i32.const 12)))
+    (local.set $rows   (call $ci (i32.const 13)))
+    (local.set $th_n   (i32.mul (local.get $cols) (local.get $rows)))
+    (local.set $zv     (f32x4.splat (global.get $Z)))
+    (local.set $ov     (f32x4.splat (global.get $ONE)))
+    (local.set $push_k (f32x4.splat (f32.mul (f32.const 79.2)  (local.get $h2))))
+    (local.set $poke_k (f32x4.splat (f32.mul (f32.const 259.2) (local.get $h2))))
+    (local.set $ring_k (f32x4.splat (f32.mul (f32.const 93.6)  (local.get $h2))))
+    (local.set $roll_k (f32x4.splat (f32.mul (f32.const 25.2)  (local.get $h2))))
+    (local.set $pin_k  (f32.mul (f32.const 0.000014) (local.get $inv_h2)))
+    (local.set $pin_kz (f32.mul (f32.const 0.000040) (local.get $inv_h2)))
+    (local.set $tp     (i32.const 139264))
+
+    (loop $t_loop
+      (if (f32.gt (f32.load (local.get $tp)) (global.get $HALF))
+        (then
+          (local.set $tx      (f32.load offset=4  (local.get $tp)))
+          (local.set $ty      (f32.load offset=8  (local.get $tp)))
+          (local.set $dx      (f32.load offset=12 (local.get $tp)))
+          (local.set $dy      (f32.load offset=16 (local.get $tp)))
+          (local.set $grab    (i32.load offset=28 (local.get $tp)))
+          (local.set $slide_r (f32.load offset=32 (local.get $tp)))
+          (local.set $str     (f32.load offset=36 (local.get $tp)))
+
+          (if (f32.lt (f32.load offset=24 (local.get $tp)) (global.get $HALF))
+            (then
+              (local.set $tx_v  (f32x4.splat (local.get $tx)))
+              (local.set $ty_v  (f32x4.splat (local.get $ty)))
+              (local.set $dx_v  (f32x4.splat (f32.mul (f32.mul (local.get $dx) (local.get $inv_sub)) (f32.const 0.65))))
+              (local.set $dy_v  (f32x4.splat (f32.mul (f32.mul (local.get $dy) (local.get $inv_sub)) (f32.const 0.65))))
+              (local.set $vx_v  (f32x4.splat (f32.div (local.get $dx) (local.get $dt))))
+              (local.set $vy_v  (f32x4.splat (f32.div (local.get $dy) (local.get $dt))))
+              (local.set $irad  (f32x4.splat (f32.div (global.get $ONE) (f32.max (f32.const 0.05) (f32.load offset=20 (local.get $tp))))))
+              (local.set $str_v (f32x4.splat (local.get $str)))
+              (local.set $off   (i32.const 0))
+              (loop $vl
+                (local.set $im   (v128.load offset=45056 (local.get $off)))
+                (local.set $im_z (v128.and (f32x4.max (local.get $im) (f32x4.splat (f32.const 0.28))) (f32x4.ge (local.get $im) (local.get $zv))))
+                (local.set $px   (v128.load offset=0    (local.get $off)))
+                (local.set $py   (v128.load offset=4096 (local.get $off)))
+                (local.set $rx_v (f32x4.sub (local.get $px) (local.get $tx_v)))
+                (local.set $ry_v (f32x4.sub (local.get $py) (local.get $ty_v)))
+                (local.set $dist (f32x4.sqrt (f32x4.add (f32x4.add (f32x4.mul (local.get $rx_v) (local.get $rx_v))
+                                                                   (f32x4.mul (local.get $ry_v) (local.get $ry_v))) (f32x4.splat (f32.const 0.0001)))))
+                (local.set $u    (f32x4.mul (local.get $dist) (local.get $irad)))
+                (local.set $t1   (f32x4.max (local.get $zv) (f32x4.sub (local.get $ov) (local.get $u))))
+                (local.set $wv   (f32x4.mul (local.get $t1) (local.get $t1)))
+                (local.set $wxy  (f32x4.mul (local.get $wv) (f32x4.max (local.get $im) (local.get $zv))))
+                (local.set $rt   (f32x4.div (f32x4.mul (f32x4.mul (local.get $wxy) (local.get $t1)) (f32x4.mul (local.get $push_k) (local.get $str_v))) (local.get $dist)))
+                (v128.store offset=0    (local.get $off) (f32x4.add (f32x4.add (local.get $px) (f32x4.mul (local.get $dx_v) (local.get $wxy))) (f32x4.mul (local.get $rx_v) (local.get $rt))))
+                (v128.store offset=4096 (local.get $off) (f32x4.add (f32x4.add (local.get $py) (f32x4.mul (local.get $dy_v) (local.get $wxy))) (f32x4.mul (local.get $ry_v) (local.get $rt))))
+                (local.set $rt (f32x4.max (local.get $zv) (f32x4.sub (local.get $ov)
+                  (f32x4.mul (f32x4.abs (f32x4.sub (local.get $u) (f32x4.splat (f32.const 1.06)))) (f32x4.splat (f32.const 1.55))))))
+                (v128.store offset=8192 (local.get $off)
+                  (f32x4.add (f32x4.sub (v128.load offset=8192 (local.get $off)) (f32x4.mul (f32x4.mul (local.get $wv) (local.get $im_z)) (f32x4.mul (local.get $poke_k) (local.get $str_v))))
+                    (f32x4.mul (f32x4.mul (f32x4.mul (local.get $rt) (local.get $rt)) (local.get $im_z))
+                      (f32x4.add (f32x4.mul (local.get $ring_k) (local.get $str_v))
+                        (f32x4.mul (f32x4.max (local.get $zv) (f32x4.div (f32x4.add (f32x4.mul (local.get $rx_v) (local.get $vx_v))
+                                                                                    (f32x4.mul (local.get $ry_v) (local.get $vy_v))) (local.get $dist))) (local.get $roll_k))))))
+                (br_if $vl (i32.lt_u (local.tee $off (i32.add (local.get $off) (i32.const 16))) (local.get $s_end)))
+              )
+            )
+            (else
+              (if (i32.and (i32.ge_s (local.get $grab) (i32.const 0)) (i32.lt_s (local.get $grab) (local.get $c_n)))
+                (then
+                  (local.set $g_base (i32.mul (i32.div_u (local.get $grab) (local.get $th_n)) (local.get $th_n)))
+                  (local.set $off    (i32.rem_u (local.get $grab) (local.get $th_n)))
+                  (local.set $gr     (i32.div_u (local.get $off) (local.get $cols)))
+                  (local.set $gc     (i32.rem_u (local.get $off) (local.get $cols)))
+                  (local.set $dy_sub (f32.mul (f32.mul (call $clamp (local.get $dy) (f32.const -0.12) (f32.const 0.12)) (local.get $inv_sub)) (f32.const 1.25)))
+                  (local.set $r (i32.const 0))
+                  (loop $pr
+                    (local.set $dr_f (f32.convert_i32_s (i32.sub (local.get $r) (local.get $gr))))
+                    (if (f32.lt (f32.abs (local.get $dr_f)) (f32.const 6.2))
+                      (then
                         (local.set $c (i32.const 0))
-                        (block $pc_done
-                          (loop $pc_loop
-                            (br_if $pc_done (i32.ge_u (local.get $c) (local.get $st_cols)))
-                            (local.set $idx (i32.add (local.get $g_base) (i32.add (i32.mul (local.get $r) (local.get $st_cols)) (local.get $c))))
-                            (local.set $off (i32.shl (local.get $idx) (i32.const 2)))
-                            (local.set $im_s (f32.load offset=73728 (local.get $off)))
-
-                            (if (f32.gt (local.get $im_s) (f32.const 0.0))
-                              (then
-                                (local.set $dc_f  (f32.convert_i32_s (i32.sub (local.get $c) (local.get $gc))))
-                                (local.set $gdist (f32.sqrt (f32.add (f32.mul (local.get $dr_f) (local.get $dr_f))
-                                                                     (f32.mul (local.get $dc_f) (local.get $dc_f)))))
-                                (local.set $tear_s (f32.load offset=90112 (local.get $off)))
-
-                                (if (f32.lt (local.get $slide_r) (f32.const 0.58))
-                                  (then
-                                    ;; --- PULL AWAY / ELASTIC TENT STRETCH ---
-                                    ;; Release a generous region from skin wrap so nylon pulls cleanly off the leg!
-                                    (if (f32.lt (local.get $gdist) (f32.const 6.2))
-                                      (then
-                                        (local.set $w_free (f32.min (f32.const 1.0) (f32.mul (f32.sub (f32.const 1.0) (f32.div (local.get $gdist) (f32.const 6.2))) (f32.const 1.55))))
-                                        (f32.store offset=98304 (local.get $off)
-                                          (f32.max (f32.load offset=98304 (local.get $off)) (local.get $w_free)))
-                                      )
-                                    )
-                                    ;; Direct fingertip grip follows finger anywhere on screen!
-                                    (if (f32.lt (local.get $gdist) (f32.const 2.6))
-                                      (then
-                                        (local.set $w (f32.sub (f32.const 1.0) (f32.div (local.get $gdist) (f32.const 2.6))))
-                                        (local.set $w (f32.mul (f32.mul (local.get $w) (local.get $w))
-                                                               (f32.max (f32.const 0.08) (f32.sub (f32.const 1.0) (f32.mul (local.get $tear_s) (f32.const 0.92))))))
-                                        (local.set $tpx (f32.add (local.get $tx) (f32.mul (local.get $dc_f) (f32.const 0.025))))
-                                        (local.set $tpy (f32.sub (local.get $ty) (f32.mul (local.get $dr_f) (f32.const 0.032))))
-                                        (local.set $cur_x (f32.load offset=49152 (local.get $off)))
-                                        (local.set $cur_y (f32.load offset=53248 (local.get $off)))
-
-                                        (f32.store offset=49152 (local.get $off)
-                                          (f32.add (local.get $cur_x) (f32.mul (f32.sub (local.get $tpx) (local.get $cur_x)) (f32.mul (local.get $w) (f32.const 0.78)))))
-                                        (f32.store offset=53248 (local.get $off)
-                                          (f32.add (local.get $cur_y) (f32.mul (f32.sub (local.get $tpy) (local.get $cur_y)) (f32.mul (local.get $w) (f32.const 0.78)))))
-                                        (f32.store offset=57344 (local.get $off)
-                                          (f32.max (f32.load offset=57344 (local.get $off)) (f32.mul (local.get $w) (f32.const 0.30))))
+                        (local.set $p (i32.add (global.get $CB) (i32.shl (i32.add (local.get $g_base) (i32.mul (local.get $r) (local.get $cols))) (i32.const 2))))
+                        (loop $pc
+                          (if (f32.gt (f32.load offset=36864 (local.get $p)) (global.get $Z))
+                            (then
+                              (local.set $dc_f (f32.convert_i32_s (i32.sub (local.get $c) (local.get $gc))))
+                              (if (f32.lt (local.get $slide_r) (f32.const 0.58))
+                                (then
+                                  (if (f32.lt (local.tee $gdist (call $hypot2 (local.get $dr_f) (local.get $dc_f))) (f32.const 6.2))
+                                    (then (call $max_s (local.get $p) (i32.const 15)
+                                      (f32.min (global.get $ONE) (f32.mul (f32.sub (global.get $ONE) (f32.div (local.get $gdist) (f32.const 6.2))) (f32.const 1.55)))))
+                                  )
+                                  (if (f32.lt (local.get $gdist) (f32.const 2.6))
+                                    (then
+                                      (local.set $w (f32.mul (call $fall2 (local.get $gdist) (f32.const 2.6))
+                                        (f32.max (f32.const 0.14) (f32.sub (global.get $ONE) (f32.mul (f32.load offset=53248 (local.get $p)) (f32.const 0.85))))))
+                                      (local.set $fac (f32.div (local.get $w) (f32.add (local.get $w) (local.get $pin_k))))
+                                      (call $lerp_s (local.get $p) (i32.const 0) (f32.add (local.get $tx) (f32.mul (local.get $dc_f) (f32.const 0.025))) (local.get $fac))
+                                      (call $lerp_s (local.get $p) (i32.const 1) (f32.sub (local.get $ty) (f32.mul (local.get $dr_f) (f32.const 0.032))) (local.get $fac))
+                                      (if (f32.gt (local.tee $tpx (f32.mul (local.get $w) (f32.const 0.30))) (f32.load offset=8192 (local.get $p)))
+                                        (then (call $lerp_s (local.get $p) (i32.const 2) (local.get $tpx) (f32.div (local.get $w) (f32.add (local.get $w) (local.get $pin_kz)))))
                                       )
                                     )
                                   )
-                                  (else
-                                    ;; --- VERTICAL SLIDE DOWN INTO ACCORDION FOLDS / UP TO SMOOTH ---
-                                    (if (f32.lt (local.get $adr) (f32.const 4.0))
-                                      (then
-                                        (local.set $w (f32.sub (f32.const 1.0) (f32.div (local.get $adr) (f32.const 4.0))))
-                                        (local.set $w (f32.mul (local.get $w)
-                                                               (f32.add (f32.const 0.72)
-                                                                        (f32.mul (f32.const 0.28)
-                                                                                 (f32.max (f32.const 0.0) (f32.sub (f32.const 1.0) (f32.div (f32.abs (local.get $dc_f)) (f32.const 10.0))))))))
-                                        (f32.store offset=53248 (local.get $off)
-                                          (f32.add (f32.load offset=53248 (local.get $off)) (f32.mul (local.get $dy_c) (f32.mul (local.get $w) (f32.const 1.25)))))
-                                        (f32.store offset=98304 (local.get $off)
-                                          (f32.max (f32.load offset=98304 (local.get $off)) (f32.mul (local.get $w) (f32.const 0.18))))
-                                      )
+                                )
+                                (else
+                                  (if (f32.lt (f32.abs (local.get $dr_f)) (f32.const 4.0))
+                                    (then
+                                      (local.set $w (f32.mul (f32.sub (global.get $ONE) (f32.div (f32.abs (local.get $dr_f)) (f32.const 4.0)))
+                                        (f32.add (f32.const 0.88) (f32.mul (f32.const 0.12)
+                                          (f32.max (global.get $Z) (f32.sub (global.get $ONE) (f32.div (f32.abs (local.get $dc_f)) (f32.const 12.0))))))))
+                                      (call $add_s (local.get $p) (i32.const 1) (f32.mul (local.get $dy_sub) (local.get $w)))
+                                      (call $max_s (local.get $p) (i32.const 15) (f32.mul (local.get $w) (f32.const 0.36)))
                                     )
                                   )
                                 )
                               )
                             )
-                            (local.set $c (i32.add (local.get $c) (i32.const 1)))
-                            (br $pc_loop)
                           )
+                          (local.set $p (i32.add (local.get $p) (i32.const 4)))
+                          (br_if $pc (i32.lt_u (local.tee $c (i32.add (local.get $c) (i32.const 1))) (local.get $cols)))
                         )
-                        (local.set $r (i32.add (local.get $r) (i32.const 1)))
-                        (br $pr_loop)
                       )
                     )
+                    (br_if $pr (i32.lt_u (local.tee $r (i32.add (local.get $r) (i32.const 1))) (local.get $rows)))
                   )
                 )
               )
             )
           )
         )
-        (local.set $t (i32.add (local.get $t) (i32.const 1)))
-        (br $t_loop)
       )
+      (local.set $tp (i32.add (local.get $tp) (i32.const 64)))
+      (br_if $t_loop (i32.lt_u (local.tee $t (i32.add (local.get $t) (i32.const 1))) (i32.const 4)))
     )
-  )
 
-  ;; -------------------------------------------------------------------------
-  ;; 4. Skin PBD Constraints (anchored firmly to rigid femur bone)
-  ;; -------------------------------------------------------------------------
-  (func $solve_skin_constraints (param $iter i32)
-    (local $c i32)
-    (local $c_count i32)
-    (local $c_ptr i32)
-    (local $vol_gain f32)
-    (local $a_off i32)
-    (local $b_off i32)
-    (local $wa f32)
-    (local $wb f32)
-    (local $wsum f32)
-    (local $rest f32)
-    (local $stiff f32)
-    (local $ax f32)
-    (local $ay f32)
-    (local $bx f32)
-    (local $by f32)
-    (local $dx f32)
-    (local $dy f32)
-    (local $dist f32)
-    (local $corr f32)
-    (local $ca f32)
-    (local $cb f32)
-    (local $strain f32)
-    (local $dz f32)
-
-    (local.set $c_count  (i32.load (i32.const 106500)))
-    (local.set $vol_gain (f32.load (i32.const 106524)))
-    (local.set $c        (i32.const 0))
-    (local.set $c_ptr    (i32.const 131072))
-
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $c) (local.get $c_count)))
-
-        (local.set $a_off (i32.shl (i32.load offset=0 (local.get $c_ptr)) (i32.const 2)))
-        (local.set $b_off (i32.shl (i32.load offset=4 (local.get $c_ptr)) (i32.const 2)))
-        (local.set $wa    (f32.max (f32.const 0.0) (f32.load offset=32768 (local.get $a_off))))
-        (local.set $wb    (f32.max (f32.const 0.0) (f32.load offset=32768 (local.get $b_off))))
-        (local.set $wsum  (f32.add (local.get $wa) (local.get $wb)))
-
-        (if (f32.gt (local.get $wsum) (f32.const 0.0))
-          (then
-            (local.set $rest  (f32.load offset=8  (local.get $c_ptr)))
-            (local.set $stiff (f32.load offset=12 (local.get $c_ptr)))
-            (local.set $ax    (f32.load offset=0    (local.get $a_off)))
-            (local.set $ay    (f32.load offset=4096 (local.get $a_off)))
-            (local.set $bx    (f32.load offset=0    (local.get $b_off)))
-            (local.set $by    (f32.load offset=4096 (local.get $b_off)))
-
-            (local.set $dx (f32.sub (local.get $bx) (local.get $ax)))
-            (local.set $dy (f32.sub (local.get $by) (local.get $ay)))
-            (local.set $dist
-              (f32.sqrt
-                (f32.add
-                  (f32.add (f32.mul (local.get $dx) (local.get $dx))
-                           (f32.mul (local.get $dy) (local.get $dy)))
-                  (f32.const 0.000001))))
-
-            (local.set $corr
-              (f32.div
-                (f32.mul (f32.div (f32.sub (local.get $dist) (local.get $rest)) (local.get $dist))
-                         (local.get $stiff))
-                (local.get $wsum)))
-
-            (local.set $ca (f32.mul (local.get $corr) (local.get $wa)))
-            (local.set $cb (f32.mul (local.get $corr) (local.get $wb)))
-
-            (f32.store offset=0    (local.get $a_off) (f32.add (local.get $ax) (f32.mul (local.get $dx) (local.get $ca))))
-            (f32.store offset=4096 (local.get $a_off) (f32.add (local.get $ay) (f32.mul (local.get $dy) (local.get $ca))))
-            (f32.store offset=0    (local.get $b_off) (f32.sub (local.get $bx) (f32.mul (local.get $dx) (local.get $cb))))
-            (f32.store offset=4096 (local.get $b_off) (f32.sub (local.get $by) (f32.mul (local.get $dy) (local.get $cb))))
-
-            (if (i32.eqz (local.get $iter))
-              (then
-                (if (f32.gt (local.get $rest) (f32.const 0.001))
-                  (then
-                    (local.set $strain (f32.div (f32.sub (local.get $rest) (local.get $dist)) (local.get $rest)))
-                    (local.set $strain (f32.min (f32.const 0.35) (f32.max (f32.const -0.35) (local.get $strain))))
-                    (local.set $dz (f32.mul (f32.mul (local.get $strain) (local.get $vol_gain)) (f32.const 0.045)))
-                    (f32.store offset=8192 (local.get $a_off)
-                      (f32.add (f32.load offset=8192 (local.get $a_off)) (f32.mul (local.get $dz) (local.get $wa))))
-                    (f32.store offset=8192 (local.get $b_off)
-                      (f32.add (f32.load offset=8192 (local.get $b_off)) (f32.mul (local.get $dz) (local.get $wb))))
-                  )
+    ;; Continuous Edge-Unzipping outward parting stress on rim vertices
+    (if (global.get $unzip_on)
+      (then
+        (local.set $tx    (global.get $unzip_x))
+        (local.set $ty    (global.get $unzip_y))
+        (local.set $fac   (f32.mul (f32.add (f32.const 950.0) (f32.min (f32.const 1400.0) (f32.mul (global.get $unzip_spd) (f32.const 650.0)))) (local.get $h2)))
+        (local.set $p     (global.get $CB))
+        (local.set $s_end (i32.add (global.get $CB) (i32.shl (local.get $c_n) (i32.const 2))))
+        (loop $uz
+          (if (f32.gt (f32.load offset=36864 (local.get $p)) (global.get $Z))
+            (then
+              (local.set $rx_s (f32.sub (f32.load (local.get $p)) (local.get $tx)))
+              (if (f32.lt (local.tee $d_s (f32.add (call $hypot2 (local.get $rx_s) (f32.sub (f32.load offset=4096 (local.get $p)) (local.get $ty))) (f32.const 0.001))) (f32.const 0.16))
+                (then
+                  (local.set $w (f32.sub (global.get $ONE) (f32.div (local.get $d_s) (f32.const 0.16))))
+                  (call $max_s (local.get $p) (i32.const 15) (f32.mul (local.get $w) (f32.const 0.68)))
+                  (call $add_s (local.get $p) (i32.const 0) (f32.mul (f32.div (local.get $rx_s) (local.get $d_s)) (f32.mul (local.get $w) (local.get $fac))))
                 )
               )
             )
           )
+          (br_if $uz (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 4))) (local.get $s_end)))
         )
-        (local.set $c     (i32.add (local.get $c) (i32.const 1)))
-        (local.set $c_ptr (i32.add (local.get $c_ptr) (i32.const 16)))
-        (br $next)
       )
     )
   )
 
   ;; -------------------------------------------------------------------------
-  ;; 5. Soft Thigh-to-Thigh Midline Collision
+  ;; 5. Reset XPBD Lagrange Multipliers (lambda = 0)
+  ;; -------------------------------------------------------------------------
+  (func $reset_lambdas
+    (local $ptr i32) (local $end i32)
+    (local.set $ptr (i32.const 196608))
+    (local.set $end (i32.add (i32.const 196608) (i32.mul (call $ci (i32.const 1)) (i32.const 24))))
+    (loop $s
+      (f32.store offset=16 (local.get $ptr) (global.get $Z))
+      (br_if $s (i32.lt_u (local.tee $ptr (i32.add (local.get $ptr) (i32.const 24))) (local.get $end)))
+    )
+    (local.set $ptr (i32.const 327680))
+    (local.set $end (i32.add (i32.const 327680) (i32.shl (call $ci (i32.const 11)) (i32.const 5))))
+    (loop $c
+      (f32.store offset=20 (local.get $ptr) (global.get $Z))
+      (br_if $c (i32.lt_u (local.tee $ptr (i32.add (local.get $ptr) (i32.const 32))) (local.get $end)))
+    )
+  )
+
+  ;; -------------------------------------------------------------------------
+  ;; 6. Skin XPBD Constraints (24B at 196608) + Volume-Preserving Z Bulge
+  ;; -------------------------------------------------------------------------
+  (func $solve_skin_constraints (param $iter i32) (param $h2 f32) (param $inv_h2 f32)
+    (local $ptr i32) (local $end i32) (local $vg f32)
+    (local $ao i32) (local $bo i32) (local $wa f32) (local $wb f32) (local $wsum f32)
+    (local $rest f32) (local $at f32) (local $lam f32) (local $dlam f32)
+    (local $ax f32) (local $ay f32) (local $bx f32) (local $by f32)
+    (local $dx f32) (local $dy f32) (local $dist f32) (local $corr f32) (local $dz f32)
+
+    (local.set $ptr (i32.const 196608))
+    (local.set $end (i32.add (i32.const 196608) (i32.mul (call $ci (i32.const 1)) (i32.const 24))))
+    (local.set $vg  (f32.mul (f32.mul (call $cf (i32.const 7)) (f32.const 162.0)) (local.get $h2)))
+
+    (loop $next
+      (local.set $ao (i32.shl (i32.load offset=0 (local.get $ptr)) (i32.const 2)))
+      (local.set $bo (i32.shl (i32.load offset=4 (local.get $ptr)) (i32.const 2)))
+      (local.set $wa (f32.max (global.get $Z) (f32.load offset=45056 (local.get $ao))))
+      (local.set $wb (f32.max (global.get $Z) (f32.load offset=45056 (local.get $bo))))
+      (if (f32.gt (local.tee $wsum (f32.add (local.get $wa) (local.get $wb))) (global.get $Z))
+        (then
+          (local.set $rest (f32.load offset=8  (local.get $ptr)))
+          (local.set $at   (f32.mul (f32.load offset=12 (local.get $ptr)) (local.get $inv_h2)))
+          (local.set $lam  (f32.load offset=16 (local.get $ptr)))
+          (local.set $ax   (f32.load offset=0    (local.get $ao)))
+          (local.set $ay   (f32.load offset=4096 (local.get $ao)))
+          (local.set $bx   (f32.load offset=0    (local.get $bo)))
+          (local.set $by   (f32.load offset=4096 (local.get $bo)))
+          (local.set $dx   (f32.sub (local.get $bx) (local.get $ax)))
+          (local.set $dy   (f32.sub (local.get $by) (local.get $ay)))
+          (local.set $dist (f32.sqrt (f32.add (f32.add (f32.mul (local.get $dx) (local.get $dx))
+                                                       (f32.mul (local.get $dy) (local.get $dy))) (f32.const 0.000001))))
+          (local.set $dlam (f32.div (f32.sub (f32.sub (local.get $rest) (local.get $dist))
+                                             (f32.mul (local.get $at) (local.get $lam)))
+                                    (f32.add (local.get $wsum) (local.get $at))))
+          (f32.store offset=16 (local.get $ptr) (f32.add (local.get $lam) (local.get $dlam)))
+          (local.set $corr (f32.div (local.get $dlam) (local.get $dist)))
+
+          (local.set $at (f32.mul (local.get $wa) (local.get $corr)))
+          (f32.store offset=0    (local.get $ao) (f32.sub (local.get $ax) (f32.mul (local.get $at) (local.get $dx))))
+          (f32.store offset=4096 (local.get $ao) (f32.sub (local.get $ay) (f32.mul (local.get $at) (local.get $dy))))
+          (local.set $at (f32.mul (local.get $wb) (local.get $corr)))
+          (f32.store offset=0    (local.get $bo) (f32.add (local.get $bx) (f32.mul (local.get $at) (local.get $dx))))
+          (f32.store offset=4096 (local.get $bo) (f32.add (local.get $by) (f32.mul (local.get $at) (local.get $dy))))
+
+          (if (i32.and (i32.eqz (local.get $iter)) (f32.gt (local.get $rest) (f32.const 0.001)))
+            (then
+              (local.set $dz (f32.mul (call $clamp (f32.div (f32.sub (local.get $rest) (local.get $dist)) (local.get $rest)) (f32.const -0.35) (f32.const 0.35)) (local.get $vg)))
+              (f32.store offset=8192 (local.get $ao) (f32.add (f32.load offset=8192 (local.get $ao)) (f32.mul (local.get $dz) (local.get $wa))))
+              (f32.store offset=8192 (local.get $bo) (f32.add (f32.load offset=8192 (local.get $bo)) (f32.mul (local.get $dz) (local.get $wb))))
+            )
+          )
+        )
+      )
+      (br_if $next (i32.lt_u (local.tee $ptr (i32.add (local.get $ptr) (i32.const 24))) (local.get $end)))
+    )
+  )
+
+  ;; -------------------------------------------------------------------------
+  ;; 7. Soft Thigh-to-Thigh Midline Collision
   ;; -------------------------------------------------------------------------
   (func $solve_thigh_collision
-    (local $cols i32)
-    (local $rows i32)
-    (local $thigh_n i32)
-    (local $r i32)
-    (local $lo i32)
-    (local $ro i32)
-    (local $lx f32)
-    (local $rx f32)
-    (local $pen f32)
-    (local $half f32)
-    (local $bulge f32)
-
-    (local.set $cols    (i32.load (i32.const 106528)))
-    (local.set $rows    (i32.load (i32.const 106532)))
-    (local.set $thigh_n (i32.mul (local.get $cols) (local.get $rows)))
-    (local.set $r       (i32.const 1))
-
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $r) (i32.sub (local.get $rows) (i32.const 1))))
-
-        (local.set $lo (i32.shl (i32.add (i32.mul (local.get $r) (local.get $cols)) (i32.sub (local.get $cols) (i32.const 1))) (i32.const 2)))
-        (local.set $ro (i32.shl (i32.add (local.get $thigh_n) (i32.mul (local.get $r) (local.get $cols))) (i32.const 2)))
-
-        (local.set $lx (f32.load offset=0 (local.get $lo)))
-        (local.set $rx (f32.load offset=0 (local.get $ro)))
-        (local.set $pen (f32.sub (local.get $lx) (f32.sub (local.get $rx) (f32.const 0.004))))
-
-        (if (f32.gt (local.get $pen) (f32.const 0.0))
-          (then
-            (local.set $half  (f32.mul (local.get $pen) (f32.const 0.5)))
-            (local.set $bulge (f32.min (f32.const 0.05) (f32.mul (local.get $pen) (f32.const 0.36))))
-            (f32.store offset=0 (local.get $lo) (f32.sub (local.get $lx) (local.get $half)))
-            (f32.store offset=0 (local.get $ro) (f32.add (local.get $rx) (local.get $half)))
-            (f32.store offset=8192 (local.get $lo) (f32.add (f32.load offset=8192 (local.get $lo)) (local.get $bulge)))
-            (f32.store offset=8192 (local.get $ro) (f32.add (f32.load offset=8192 (local.get $ro)) (local.get $bulge)))
-          )
+    (local $cols i32) (local $rm1 i32) (local $th_n i32) (local $r i32) (local $lo i32) (local $ro i32) (local $pen f32) (local $b f32)
+    (local.set $cols (call $ci (i32.const 8)))
+    (local.set $rm1  (i32.sub (call $ci (i32.const 9)) (i32.const 1)))
+    (local.set $th_n (i32.mul (local.get $cols) (i32.add (local.get $rm1) (i32.const 1))))
+    (local.set $r    (i32.const 1))
+    (loop $next
+      (local.set $lo (i32.shl (i32.add (i32.mul (local.get $r) (local.get $cols)) (i32.sub (local.get $cols) (i32.const 1))) (i32.const 2)))
+      (local.set $ro (i32.shl (i32.add (local.get $th_n) (i32.mul (local.get $r) (local.get $cols))) (i32.const 2)))
+      (if (f32.gt (local.tee $pen (f32.sub (f32.load (local.get $lo)) (f32.sub (f32.load (local.get $ro)) (f32.const 0.004)))) (global.get $Z))
+        (then
+          (local.set $b   (f32.min (f32.const 0.03) (f32.mul (local.get $pen) (f32.const 0.32))))
+          (local.set $pen (f32.mul (local.get $pen) (global.get $HALF)))
+          (call $add_s (local.get $lo) (i32.const 0) (f32.neg (local.get $pen)))
+          (call $add_s (local.get $ro) (i32.const 0) (local.get $pen))
+          (call $add_s (local.get $lo) (i32.const 2) (local.get $b))
+          (call $add_s (local.get $ro) (i32.const 2) (local.get $b))
         )
-        (local.set $r (i32.add (local.get $r) (i32.const 1)))
-        (br $next)
       )
+      (br_if $next (i32.lt_u (local.tee $r (i32.add (local.get $r) (i32.const 1))) (local.get $rm1)))
     )
   )
 
   ;; -------------------------------------------------------------------------
-  ;; 6. Stocking PBD: High-Elasticity Pull-Off, Accordion Folds & Organic Tear
+  ;; 8. Stocking XPBD (32B at 327680): Newton Tension + 2-Stage Bridges + Unzip
   ;; -------------------------------------------------------------------------
-  (func $solve_stocking_constraints (param $iter i32)
-    (local $c i32)
-    (local $c_count i32)
-    (local $c_ptr i32)
-    (local $st_cols i32)
-    (local $st_thigh_n i32)
-    (local $tear_en f32)
-    (local $flags i32)
-    (local $a i32)
-    (local $b i32)
-    (local $a_off i32)
-    (local $b_off i32)
-    (local $wa f32)
-    (local $wb f32)
-    (local $wsum f32)
-    (local $rest f32)
-    (local $stiff f32)
-    (local $max_r f32)
-    (local $ax f32)
-    (local $ay f32)
-    (local $az f32)
-    (local $bx f32)
-    (local $by f32)
-    (local $bz f32)
-    (local $dx f32)
-    (local $dy f32)
-    (local $dz f32)
-    (local $dist f32)
-    (local $ratio f32)
-    (local $eff_max f32)
-    (local $ta f32)
-    (local $tb f32)
-    (local $ra f32)
-    (local $rb f32)
-    (local $stiff_eff f32)
-    (local $corr f32)
-    (local $ca f32)
-    (local $cb f32)
-    (local $comp f32)
-    (local $step_k i32)
-    (local $nb i32)
-    (local $nb_off i32)
-    (local $base_lo i32)
-    (local $base_hi i32)
-    (local $run_val f32)
-    (local $inv_gap f32)
+  (func $break_c (param $ptr i32) (param $ao i32) (param $bo i32) (param $tear f32) (param $a i32) (param $run_b f32)
+    (i32.store offset=24 (local.get $ptr) (i32.const 0))
+    (f32.store offset=28 (local.get $ptr) (global.get $Z))
+    (call $max_ps (i32.const 13) (local.get $ao) (local.get $bo) (local.get $tear))
+    (if (f32.gt (local.get $run_b) (global.get $Z))
+      (then
+        (f32.store offset=57344 (local.get $ao) (global.get $ONE))
+        (call $max_s (local.get $bo) (i32.const 14) (local.get $run_b))
+        (call $spawn_run_pair (local.get $a))
+      )
+    )
+  )
 
-    (local.set $c_count    (i32.load (i32.const 106540)))
-    (local.set $st_cols    (i32.load (i32.const 106544)))
-    (local.set $st_thigh_n (i32.mul (local.get $st_cols) (i32.load (i32.const 106548))))
-    (local.set $tear_en    (f32.load (i32.const 106560)))
-    (local.set $c          (i32.const 0))
-    (local.set $c_ptr      (i32.const 262144))
+  (func $solve_stocking_constraints (param $last_it i32) (param $first_sub i32) (param $last_sub i32) (param $inv_h2 f32) (param $dt f32)
+    (local $ptr i32) (local $end i32) (local $tear_en f32) (local $uz_on i32) (local $drain f32)
+    (local $flags i32) (local $a i32) (local $b i32) (local $ao i32) (local $bo i32)
+    (local $wa f32) (local $wb f32) (local $wsum f32) (local $rest f32) (local $rest_e f32)
+    (local $alpha f32) (local $at f32) (local $max_f f32) (local $lam f32) (local $dlam f32)
+    (local $dx f32) (local $dy f32) (local $dz f32) (local $dist f32) (local $ratio f32) (local $corr f32)
+    (local $fn f32) (local $eff_m f32) (local $mx f32) (local $my f32) (local $near_u i32) (local $on_rim i32) (local $bhp f32) (local $rips i32)
 
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $c) (local.get $c_count)))
+    (local.set $ptr     (i32.const 327680))
+    (local.set $end     (i32.add (i32.const 327680) (i32.shl (call $ci (i32.const 11)) (i32.const 5))))
+    (local.set $tear_en (call $cf (i32.const 16)))
+    (local.set $uz_on   (global.get $unzip_on))
+    (local.set $drain   (f32.mul (f32.add (f32.const 3.2) (f32.min (f32.const 10.0) (f32.mul (global.get $unzip_spd) (f32.const 4.0)))) (local.get $dt)))
 
-        (local.set $flags (i32.load offset=20 (local.get $c_ptr)))
-        (if (i32.and (local.get $flags) (i32.const 1))
-          (then
-            (local.set $a     (i32.load offset=0 (local.get $c_ptr)))
-            (local.set $b     (i32.load offset=4 (local.get $c_ptr)))
-            (local.set $a_off (i32.shl (local.get $a) (i32.const 2)))
-            (local.set $b_off (i32.shl (local.get $b) (i32.const 2)))
-            (local.set $wa    (f32.load offset=73728 (local.get $a_off)))
-            (local.set $wb    (f32.load offset=73728 (local.get $b_off)))
-            (local.set $wsum  (f32.add (local.get $wa) (local.get $wb)))
+    (loop $next
+      (if (i32.and (local.tee $flags (i32.load offset=24 (local.get $ptr))) (i32.const 17))
+        (then
+          (local.set $ao (i32.add (global.get $CB) (i32.shl (local.tee $a (i32.load offset=0 (local.get $ptr))) (i32.const 2))))
+          (local.set $bo (i32.add (global.get $CB) (i32.shl (local.tee $b (i32.load offset=4 (local.get $ptr))) (i32.const 2))))
+          (local.set $wa (f32.load offset=36864 (local.get $ao)))
+          (local.set $wb (f32.load offset=36864 (local.get $bo)))
+          (if (f32.gt (local.tee $wsum (f32.add (local.get $wa) (local.get $wb))) (global.get $Z))
+            (then
+              (local.set $rest  (f32.load offset=8  (local.get $ptr)))
+              (local.set $alpha (f32.load offset=12 (local.get $ptr)))
+              (local.set $max_f (f32.load offset=16 (local.get $ptr)))
+              (local.set $lam   (f32.load offset=20 (local.get $ptr)))
 
-            (if (f32.gt (local.get $wsum) (f32.const 0.0))
-              (then
-                (local.set $rest  (f32.load offset=8  (local.get $c_ptr)))
-                (local.set $stiff (f32.load offset=12 (local.get $c_ptr)))
-                (local.set $max_r (f32.load offset=16 (local.get $c_ptr)))
-                (local.set $ax    (f32.load offset=49152 (local.get $a_off)))
-                (local.set $ay    (f32.load offset=53248 (local.get $a_off)))
-                (local.set $az    (f32.load offset=57344 (local.get $a_off)))
-                (local.set $bx    (f32.load offset=49152 (local.get $b_off)))
-                (local.set $by    (f32.load offset=53248 (local.get $b_off)))
-                (local.set $bz    (f32.load offset=57344 (local.get $b_off)))
+              (local.set $dx   (f32.sub (f32.load (local.get $bo)) (f32.load (local.get $ao))))
+              (local.set $dy   (f32.sub (f32.load offset=4096 (local.get $bo)) (f32.load offset=4096 (local.get $ao))))
+              (local.set $dz   (f32.mul (f32.sub (f32.load offset=8192 (local.get $bo)) (f32.load offset=8192 (local.get $ao))) (f32.const 0.55)))
+              (local.set $dist (f32.sqrt (f32.add (f32.add (f32.add (f32.mul (local.get $dx) (local.get $dx))
+                                                                    (f32.mul (local.get $dy) (local.get $dy)))
+                                                           (f32.mul (local.get $dz) (local.get $dz))) (f32.const 0.000001))))
+              (local.set $ratio  (f32.div (local.get $dist) (f32.max (local.get $rest) (f32.const 0.001))))
+              (local.set $rest_e (select (f32.mul (local.get $rest) (f32.const 0.96)) (local.get $rest)
+                                         (i32.eq (i32.and (local.get $flags) (i32.const 3)) (i32.const 3))))
 
-                (local.set $dx (f32.sub (local.get $bx) (local.get $ax)))
-                (local.set $dy (f32.sub (local.get $by) (local.get $ay)))
-                (local.set $dz (f32.mul (f32.sub (local.get $bz) (local.get $az)) (f32.const 0.55)))
-                (local.set $dist
-                  (f32.sqrt
-                    (f32.add
-                      (f32.add (f32.add (f32.mul (local.get $dx) (local.get $dx))
-                                        (f32.mul (local.get $dy) (local.get $dy)))
-                               (f32.mul (local.get $dz) (local.get $dz)))
-                      (f32.const 0.000001))))
-                (local.set $ratio (f32.div (local.get $dist) (f32.max (local.get $rest) (f32.const 0.001))))
+              ;; Real textile membrane: weft & shear are tension-only (zero compressive buckling on tapered thigh!),
+              ;; vertical warp collapses softly into horizontal accordion folds with anti-inversion gap.
+              (if (i32.or (f32.gt (local.get $dist) (local.get $rest_e))
+                          (i32.ne (i32.and (local.get $flags) (i32.const 8)) (i32.const 0)))
+                (then
+                  (local.set $at (local.get $alpha))
+                  (if (f32.lt (local.get $dist) (local.get $rest_e))
+                    (then (local.set $at (f32.const 0.06)))
+                    (else (if (i32.eq (local.get $flags) (i32.const 1)) (then (local.set $at (f32.mul (local.get $at) (f32.const 1.45))))))
+                  )
+                  (local.set $at   (f32.mul (local.get $at) (local.get $inv_h2)))
+                  (local.set $dlam (f32.div (f32.sub (f32.sub (local.get $rest_e) (local.get $dist))
+                                                     (f32.mul (local.get $at) (local.get $lam)))
+                                            (f32.add (local.get $wsum) (local.get $at))))
+                  (f32.store offset=20 (local.get $ptr) (local.tee $lam (f32.add (local.get $lam) (local.get $dlam))))
 
-                (if (i32.eqz (local.get $iter))
-                  (then
-                    ;; Real-time stretch sheen metric
-                    (if (f32.gt (local.get $ratio) (f32.const 1.05))
-                      (then
-                        (local.set $comp (f32.min (f32.const 2.0) (f32.sub (local.get $ratio) (f32.const 1.05))))
-                        (f32.store offset=81920 (local.get $a_off) (f32.max (f32.load offset=81920 (local.get $a_off)) (local.get $comp)))
-                        (f32.store offset=81920 (local.get $b_off) (f32.max (f32.load offset=81920 (local.get $b_off)) (local.get $comp)))
-                      )
+                  (local.set $corr (f32.div (local.get $dlam) (local.get $dist)))
+                  (call $mv3 (local.get $ao) (f32.neg (f32.mul (local.get $wa) (local.get $corr))) (local.get $dx) (local.get $dy) (local.get $dz))
+                  (call $mv3 (local.get $bo) (f32.mul (local.get $wb) (local.get $corr))           (local.get $dx) (local.get $dy) (local.get $dz))
+                )
+              )
+
+              (if (i32.and (local.get $flags) (i32.const 8))
+                (then
+                  (if (f32.gt (local.tee $at (f32.sub (f32.add (f32.load offset=4096 (local.get $bo)) (f32.const 0.015)) (f32.load offset=4096 (local.get $ao)))) (global.get $Z))
+                    (then
+                      (local.set $at (f32.div (local.get $at) (local.get $wsum)))
+                      (call $add_s (local.get $ao) (i32.const 1) (f32.mul (local.get $at) (local.get $wa)))
+                      (call $add_s (local.get $bo) (i32.const 1) (f32.neg (f32.mul (local.get $at) (local.get $wb))))
                     )
-                    ;; Vertical accordion bunching
-                    (if (i32.and (local.get $flags) (i32.const 8))
-                      (then
-                        (if (f32.lt (local.get $ratio) (f32.const 0.94))
-                          (then
-                            (local.set $comp (f32.min (f32.const 0.95) (f32.sub (f32.const 0.94) (local.get $ratio))))
-                            (f32.store offset=86016 (local.get $a_off) (f32.max (f32.load offset=86016 (local.get $a_off)) (local.get $comp)))
-                            (f32.store offset=86016 (local.get $b_off) (f32.max (f32.load offset=86016 (local.get $b_off)) (local.get $comp)))
-                          )
+                  )
+                )
+              )
+
+              (if (local.get $last_it)
+                (then
+                  (if (f32.gt (local.get $ratio) (f32.const 1.05))
+                    (then (call $max_ps (i32.const 11) (local.get $ao) (local.get $bo)
+                            (f32.min (f32.const 2.0) (f32.sub (local.get $ratio) (f32.const 1.05)))))
+                  )
+                  (if (i32.and (i32.ne (i32.and (local.get $flags) (i32.const 8)) (i32.const 0)) (f32.lt (local.get $ratio) (f32.const 0.94)))
+                    (then (call $max_ps (i32.const 12) (local.get $ao) (local.get $bo)
+                            (f32.min (f32.const 0.95) (f32.sub (f32.const 0.94) (local.get $ratio)))))
+                  )
+
+                  (local.set $fn (f32.mul (f32.mul (f32.max (global.get $Z) (f32.neg (local.get $lam))) (local.get $inv_h2)) (f32.const 0.048)))
+                  (call $max_ps (i32.const 16) (local.get $ao) (local.get $bo) (local.get $fn))
+
+                  (local.set $mx (f32.mul (global.get $HALF) (f32.add (f32.load (local.get $ao)) (f32.load (local.get $bo)))))
+                  (local.set $my (f32.mul (global.get $HALF) (f32.add (f32.load offset=4096 (local.get $ao)) (f32.load offset=4096 (local.get $bo)))))
+
+                  (local.set $eff_m (local.get $max_f))
+                  (if (i32.and (i32.eqz (i32.and (local.get $flags) (i32.const 16)))
+                               (f32.gt (f32.max (f32.load offset=57344 (local.get $ao)) (f32.load offset=57344 (local.get $bo))) (f32.const 0.25)))
+                    (then (local.set $eff_m (f32.mul (local.get $eff_m) (f32.const 0.82))))
+                  )
+
+                  (local.set $on_rim
+                    (i32.or (f32.gt (f32.max (f32.load offset=53248 (local.get $ao)) (f32.load offset=53248 (local.get $bo))) (f32.const 0.20))
+                            (f32.gt (f32.max (f32.load offset=57344 (local.get $ao)) (f32.load offset=57344 (local.get $bo))) (f32.const 0.25))))
+                  (local.set $near_u (i32.const 0))
+                  (if (local.get $uz_on)
+                    (then
+                      (if (f32.lt (call $hypot2 (f32.sub (local.get $mx) (global.get $unzip_x)) (f32.sub (local.get $my) (global.get $unzip_y))) (f32.const 0.16))
+                        (then
+                          (local.set $near_u (i32.const 1))
+                          (if (local.get $on_rim) (then (local.set $eff_m (f32.mul (local.get $eff_m) (f32.const 0.36)))))
                         )
                       )
                     )
+                  )
 
-                    ;; Tearing ONLY possible during active PINCH pull-away (never on Press/Jiggle/Slide)
-                    (if (f32.gt (local.get $tear_en) (f32.const 0.5))
-                      (then
-                        (local.set $ta (f32.load offset=90112 (local.get $a_off)))
-                        (local.set $tb (f32.load offset=90112 (local.get $b_off)))
-                        (local.set $ra (f32.load offset=94208 (local.get $a_off)))
-                        (local.set $rb (f32.load offset=94208 (local.get $b_off)))
-                        (local.set $eff_max (local.get $max_r))
-                        (if (f32.gt (f32.max (local.get $ra) (local.get $rb)) (f32.const 0.25))
-                          (then (local.set $eff_max (f32.mul (local.get $eff_max) (f32.const 0.82))))
+                  (if (f32.gt (local.get $fn) (f32.load offset=88 (global.get $CFG)))
+                    (then
+                      (f32.store offset=88 (global.get $CFG) (local.get $fn))
+                      (if (i32.and (i32.eqz (i32.load offset=96 (global.get $CFG))) (f32.gt (local.get $fn) (f32.const 3.0)))
+                        (then
+                          (f32.store offset=112 (global.get $CFG) (local.get $mx))
+                          (f32.store offset=116 (global.get $CFG) (local.get $my))
                         )
-                        (if (f32.gt (local.get $ratio) (local.get $eff_max))
-                          (then
-                            (i32.store offset=20 (local.get $c_ptr) (i32.const 0))
-                            (i32.store (i32.const 106564) (i32.add (i32.load (i32.const 106564)) (i32.const 1)))
+                      )
+                    )
+                  )
+                  (call $max_at (i32.const 143452) (f32.div (local.get $fn) (f32.max (local.get $eff_m) (global.get $HALF))))
 
-                            ;; Smooth continuous tear field for organic per-pixel frayed hole
-                            (f32.store offset=90112 (local.get $a_off) (f32.min (f32.const 1.0) (f32.add (local.get $ta) (f32.const 0.78))))
-                            (f32.store offset=90112 (local.get $b_off) (f32.min (f32.const 1.0) (f32.add (local.get $tb) (f32.const 0.78))))
-
-                            ;; Vertical topological ladder run ("strelka") along knit column
-                            (if (i32.and (local.get $flags) (i32.const 2))
-                              (then
-                                (f32.store offset=94208 (local.get $a_off) (f32.const 1.0))
-                                (f32.store offset=94208 (local.get $b_off) (f32.max (local.get $rb) (f32.const 0.65)))
-                                (if (i32.lt_u (local.get $a) (local.get $st_thigh_n))
-                                  (then
-                                    (local.set $base_lo (i32.const 0))
-                                    (local.set $base_hi (local.get $st_thigh_n))
-                                  )
-                                  (else
-                                    (local.set $base_lo (local.get $st_thigh_n))
-                                    (local.set $base_hi (i32.shl (local.get $st_thigh_n) (i32.const 1)))
-                                  )
+                  ;; Two-Stage Bridge Tearing
+                  (if (i32.and (local.get $flags) (i32.const 16))
+                    (then
+                      (local.set $bhp (f32.load offset=28 (local.get $ptr)))
+                      (if (i32.and (local.get $first_sub) (local.get $near_u))
+                        (then (f32.store offset=28 (local.get $ptr) (local.tee $bhp (f32.sub (local.get $bhp) (local.get $drain)))))
+                      )
+                      (if (i32.or (f32.le (local.get $bhp) (global.get $Z))
+                            (i32.and (i32.or (f32.gt (local.get $tear_en) (global.get $HALF)) (local.get $near_u))
+                                     (i32.or (f32.gt (local.get $fn) (local.get $eff_m)) (f32.gt (local.get $ratio) (f32.const 3.6)))))
+                        (then
+                          (local.set $flags (i32.const 0))
+                          (drop (call $record_rip (local.get $mx) (local.get $my)))
+                          (call $break_c (local.get $ptr) (local.get $ao) (local.get $bo) (global.get $ONE) (local.get $a) (f32.const 0.72))
+                        )
+                      )
+                    )
+                    (else
+                      (if (i32.and
+                            (i32.or (f32.gt (local.get $tear_en) (global.get $HALF)) (i32.and (local.get $near_u) (local.get $on_rim)))
+                            (i32.or (f32.gt (local.get $fn) (local.get $eff_m))
+                                    (f32.gt (local.get $ratio) (select (f32.const 3.6) (f32.const 3.1) (i32.and (local.get $flags) (i32.const 8))))))
+                        (then
+                          (local.set $rips (call $record_rip (local.get $mx) (local.get $my)))
+                          (if (i32.eq (i32.and (local.get $flags) (i32.const 6)) (i32.const 2))
+                            (then
+                              (if (i32.or (i32.le_s (local.get $rips) (i32.const 2))
+                                          (i32.ne (i32.and (i32.add (i32.mul (local.get $a) (i32.const 37)) (i32.mul (local.get $b) (i32.const 17))) (i32.const 3)) (i32.const 0)))
+                                (then
+                                  (i32.store offset=24 (local.get $ptr) (local.tee $flags (i32.const 18)))
+                                  (f32.store offset=8  (local.get $ptr) (f32.max (f32.mul (local.get $rest) (f32.const 1.75)) (f32.mul (local.get $dist) (f32.const 0.72))))
+                                  (f32.store offset=12 (local.get $ptr) (f32.mul (local.get $alpha) (f32.const 4.5)))
+                                  (f32.store offset=16 (local.get $ptr) (f32.mul (local.get $max_f) (f32.const 0.42)))
+                                  (f32.store offset=28 (local.get $ptr) (global.get $ONE))
+                                  (call $max_ps (i32.const 13) (local.get $ao) (local.get $bo) (f32.const 0.68))
+                                  (f32.store offset=57344 (local.get $ao) (global.get $ONE))
+                                  (call $max_s (local.get $bo) (i32.const 14) (f32.const 0.55))
+                                  (call $spawn_run_pair (local.get $a))
                                 )
-                                (local.set $run_val (f32.const 0.90))
-                                (local.set $step_k (i32.const 1))
-                                (block $lad_done
-                                  (loop $lad_loop
-                                    (br_if $lad_done (i32.gt_u (local.get $step_k) (i32.const 7)))
-                                    (local.set $nb (i32.sub (local.get $a) (i32.mul (local.get $step_k) (local.get $st_cols))))
-                                    (if (i32.ge_s (local.get $nb) (local.get $base_lo))
-                                      (then
-                                        (local.set $nb_off (i32.shl (local.get $nb) (i32.const 2)))
-                                        (f32.store offset=94208 (local.get $nb_off)
-                                          (f32.max (f32.load offset=94208 (local.get $nb_off)) (local.get $run_val)))
-                                      )
-                                    )
-                                    (local.set $nb (i32.add (local.get $a) (i32.mul (local.get $step_k) (local.get $st_cols))))
-                                    (if (i32.lt_s (local.get $nb) (local.get $base_hi))
-                                      (then
-                                        (local.set $nb_off (i32.shl (local.get $nb) (i32.const 2)))
-                                        (f32.store offset=94208 (local.get $nb_off)
-                                          (f32.max (f32.load offset=94208 (local.get $nb_off)) (local.get $run_val)))
-                                      )
-                                    )
-                                    (local.set $run_val (f32.mul (local.get $run_val) (f32.const 0.80)))
-                                    (local.set $step_k (i32.add (local.get $step_k) (i32.const 1)))
-                                    (br $lad_loop)
-                                  )
+                                (else
+                                  (local.set $flags (i32.const 0))
+                                  (call $break_c (local.get $ptr) (local.get $ao) (local.get $bo) (f32.const 0.92) (local.get $a) (f32.const 0.65))
                                 )
                               )
                             )
-                            (local.set $flags (i32.const 0))
+                            (else
+                              (call $break_c (local.get $ptr) (local.get $ao) (local.get $bo)
+                                (select (global.get $ONE)
+                                        (select (f32.const 0.85) (f32.const 0.72) (i32.and (local.get $flags) (i32.const 8)))
+                                        (i32.and (local.get $flags) (i32.const 4)))
+                                (local.get $a)
+                                (select (f32.const 0.60) (global.get $Z) (i32.eq (i32.and (local.get $flags) (i32.const 6)) (i32.const 6))))
+                              (local.set $flags (i32.const 0))
+                            )
                           )
                         )
                       )
                     )
                   )
-                )
 
-                ;; Solve intact elastic nylon spring
-                (if (i32.and (local.get $flags) (i32.const 1))
-                  (then
-                    (local.set $stiff_eff (local.get $stiff))
-                    ;; Vertical warp collapses softly into folds when compressed
-                    (if (i32.and (local.get $flags) (i32.const 8))
-                      (then
-                        (if (f32.lt (local.get $dist) (local.get $rest))
-                          (then (local.set $stiff_eff (f32.const 0.022)))
-                        )
-                      )
-                    )
-                    ;; While stretching in pinch pull-off, let nylon stretch generously before reaching taut stop!
-                    (if (f32.gt (f32.max (f32.load offset=98304 (local.get $a_off))
-                                         (f32.load offset=98304 (local.get $b_off))) (f32.const 0.25))
-                      (then (local.set $stiff_eff (f32.mul (local.get $stiff_eff) (f32.const 0.42))))
-                    )
-
-                    (local.set $corr
-                      (f32.div
-                        (f32.mul (f32.div (f32.sub (local.get $dist) (local.get $rest)) (local.get $dist))
-                                 (local.get $stiff_eff))
-                        (local.get $wsum)))
-                    (local.set $ca (f32.mul (local.get $corr) (local.get $wa)))
-                    (local.set $cb (f32.mul (local.get $corr) (local.get $wb)))
-
-                    (local.set $ay (f32.add (local.get $ay) (f32.mul (local.get $dy) (local.get $ca))))
-                    (local.set $by (f32.sub (local.get $by) (f32.mul (local.get $dy) (local.get $cb))))
-
-                    (if (i32.and (local.get $flags) (i32.const 8))
-                      (then
-                        (local.set $inv_gap (f32.sub (f32.add (local.get $by) (f32.const 0.015)) (local.get $ay)))
-                        (if (f32.gt (local.get $inv_gap) (f32.const 0.0))
-                          (then
-                            (local.set $ay (f32.add (local.get $ay) (f32.div (f32.mul (local.get $inv_gap) (local.get $wa)) (local.get $wsum))))
-                            (local.set $by (f32.sub (local.get $by) (f32.div (f32.mul (local.get $inv_gap) (local.get $wb)) (local.get $wsum))))
-                          )
-                        )
-                      )
-                    )
-
-                    (f32.store offset=49152 (local.get $a_off) (f32.add (local.get $ax) (f32.mul (local.get $dx) (local.get $ca))))
-                    (f32.store offset=53248 (local.get $a_off) (local.get $ay))
-                    (f32.store offset=57344 (local.get $a_off) (f32.add (local.get $az) (f32.mul (local.get $dz) (local.get $ca))))
-                    (f32.store offset=49152 (local.get $b_off) (f32.sub (local.get $bx) (f32.mul (local.get $dx) (local.get $cb))))
-                    (f32.store offset=53248 (local.get $b_off) (local.get $by))
-                    (f32.store offset=57344 (local.get $b_off) (f32.sub (local.get $bz) (f32.mul (local.get $dz) (local.get $cb))))
+                  (if (i32.and (local.get $last_sub) (i32.ne (i32.and (local.get $flags) (i32.const 16)) (i32.const 0)))
+                    (then (drop (call $inc_cfg (i32.const 31))))
                   )
                 )
               )
             )
           )
         )
-        (local.set $c     (i32.add (local.get $c) (i32.const 1)))
-        (local.set $c_ptr (i32.add (local.get $c_ptr) (i32.const 24)))
-        (br $next)
       )
+      (br_if $next (i32.lt_u (local.tee $ptr (i32.add (local.get $ptr) (i32.const 32))) (local.get $end)))
     )
   )
 
   ;; -------------------------------------------------------------------------
-  ;; 7. Two-Way Coupling: Elastic Snap-Back, Static Grip & Skindentation
+  ;; Coupling Helpers: 5-Tap Recoil Punch & Skindentation Band
   ;; -------------------------------------------------------------------------
-  (func $couple_stocking_and_skin
-    (local $s_cols i32)
-    (local $s_rows i32)
-    (local $s_thigh_n i32)
-    (local $st_cols i32)
-    (local $st_rows i32)
-    (local $st_thigh_n i32)
-    (local $y_top f32)
-    (local $y_bot f32)
-    (local $y_span f32)
-    (local $cuff_tight f32)
-    (local $thigh i32)
-    (local $s_base i32)
-    (local $st_base i32)
-    (local $r i32)
-    (local $c i32)
-    (local $idx i32)
-    (local $off i32)
-    (local $cx f32)
-    (local $cy f32)
-    (local $cz f32)
-    (local $pmask f32)
-    (local $rf f32)
-    (local $sr i32)
-    (local $sr1 i32)
-    (local $ft f32)
-    (local $o0 i32)
-    (local $o1 i32)
-    (local $skinL f32)
-    (local $skinR f32)
-    (local $targetX f32)
-    (local $tear f32)
-    (local $bunch f32)
-    (local $k_wrap f32)
-    (local $tz f32)
-    (local $cuff_y f32)
-    (local $tight f32)
-    (local $s_idx i32)
-    (local $s_off i32)
-    (local $s_im_raw f32)
-    (local $s_im_xy f32)
-    (local $s_im_z f32)
-    (local $sy f32)
-    (local $dy f32)
-    (local $midX f32)
-    (local $w f32)
-
-    (local.set $s_cols     (i32.load (i32.const 106528)))
-    (local.set $s_rows     (i32.load (i32.const 106532)))
-    (local.set $s_thigh_n  (i32.mul (local.get $s_cols) (local.get $s_rows)))
-    (local.set $st_cols    (i32.load (i32.const 106544)))
-    (local.set $st_rows    (i32.load (i32.const 106548)))
-    (local.set $st_thigh_n (i32.mul (local.get $st_cols) (local.get $st_rows)))
-    (local.set $cuff_tight (f32.load (i32.const 106556)))
-    (local.set $y_top      (f32.load (i32.const 106568)))
-    (local.set $y_bot      (f32.load (i32.const 106572)))
-    (local.set $y_span     (f32.sub (local.get $y_top) (local.get $y_bot)))
-
-    (local.set $thigh (i32.const 0))
-    (block $th_done
-      (loop $th_loop
-        (br_if $th_done (i32.ge_u (local.get $thigh) (i32.const 2)))
-        (local.set $s_base  (i32.mul (local.get $thigh) (local.get $s_thigh_n)))
-        (local.set $st_base (i32.mul (local.get $thigh) (local.get $st_thigh_n)))
-
-        (local.set $r (i32.const 0))
-        (block $r_done
-          (loop $r_loop
-            (br_if $r_done (i32.ge_u (local.get $r) (local.get $st_rows)))
-            (local.set $c (i32.const 0))
-            (block $c_done
-              (loop $c_loop
-                (br_if $c_done (i32.ge_u (local.get $c) (local.get $st_cols)))
-                (local.set $idx (i32.add (local.get $st_base) (i32.add (i32.mul (local.get $r) (local.get $st_cols)) (local.get $c))))
-                (local.set $off (i32.shl (local.get $idx) (i32.const 2)))
-
-                (if (f32.gt (f32.load offset=73728 (local.get $off)) (f32.const 0.0))
-                  (then
-                    (local.set $cx    (f32.load offset=49152 (local.get $off)))
-                    (local.set $cy    (f32.load offset=53248 (local.get $off)))
-                    (local.set $cz    (f32.load offset=57344 (local.get $off)))
-                    (local.set $tear  (f32.load offset=90112 (local.get $off)))
-                    (local.set $bunch (f32.load offset=86016 (local.get $off)))
-                    (local.set $pmask (f32.load offset=98304 (local.get $off)))
-
-                    (local.set $cy (f32.min (f32.sub (local.get $y_top) (f32.const 0.14)) (f32.max (local.get $y_bot) (local.get $cy))))
-                    (f32.store offset=53248 (local.get $off) (local.get $cy))
-
-                    (local.set $rf
-                      (f32.mul (f32.div (f32.sub (local.get $y_top) (local.get $cy)) (local.get $y_span))
-                               (f32.convert_i32_s (i32.sub (local.get $s_rows) (i32.const 1)))))
-                    (local.set $rf (f32.min (f32.sub (f32.convert_i32_s (local.get $s_rows)) (f32.const 1.001))
-                                            (f32.max (f32.const 0.0) (local.get $rf))))
-                    (local.set $sr  (i32.trunc_f32_s (local.get $rf)))
-                    (local.set $sr1 (i32.add (local.get $sr) (i32.const 1)))
-                    (local.set $ft  (f32.sub (local.get $rf) (f32.convert_i32_s (local.get $sr))))
-
-                    (local.set $o0 (i32.shl (i32.add (local.get $s_base) (i32.mul (local.get $sr)  (local.get $s_cols))) (i32.const 2)))
-                    (local.set $o1 (i32.shl (i32.add (local.get $s_base) (i32.mul (local.get $sr1) (local.get $s_cols))) (i32.const 2)))
-                    (local.set $skinL
-                      (f32.add (f32.load offset=0 (local.get $o0))
-                               (f32.mul (f32.sub (f32.load offset=0 (local.get $o1)) (f32.load offset=0 (local.get $o0))) (local.get $ft))))
-
-                    (local.set $o0 (i32.add (local.get $o0) (i32.shl (i32.sub (local.get $s_cols) (i32.const 1)) (i32.const 2))))
-                    (local.set $o1 (i32.add (local.get $o1) (i32.shl (i32.sub (local.get $s_cols) (i32.const 1)) (i32.const 2))))
-                    (local.set $skinR
-                      (f32.add (f32.load offset=0 (local.get $o0))
-                               (f32.mul (f32.sub (f32.load offset=0 (local.get $o1)) (f32.load offset=0 (local.get $o0))) (local.get $ft))))
-
-                    (local.set $targetX
-                      (f32.add (local.get $skinL)
-                               (f32.mul (f32.load offset=77824 (local.get $off)) (f32.sub (local.get $skinR) (local.get $skinL)))))
-
-                    ;; Wrap hugs thigh tightly when not pinched -> drops to 0 when pulled away!
-                    (if (i32.or (i32.eqz (local.get $c)) (i32.eq (local.get $c) (i32.sub (local.get $st_cols) (i32.const 1))))
-                      (then (local.set $k_wrap (f32.const 0.62)))
-                      (else (local.set $k_wrap (f32.const 0.30)))
-                    )
-                    ;; Release pulled vertices completely from thigh contour while pinched!
-                    (local.set $k_wrap (f32.mul (local.get $k_wrap) (f32.max (f32.const 0.0) (f32.sub (f32.const 1.0) (local.get $pmask)))))
-                    (local.set $k_wrap (f32.mul (local.get $k_wrap) (f32.max (f32.const 0.05) (f32.sub (f32.const 1.0) (f32.mul (local.get $tear) (f32.const 0.90))))))
-
-                    (f32.store offset=49152 (local.get $off)
-                      (f32.add (local.get $cx) (f32.mul (f32.sub (local.get $targetX) (local.get $cx)) (local.get $k_wrap))))
-
-                    ;; Accordion Z-pleats + elastic hug back to skin after pinch release
-                    (local.set $tz (f32.add (f32.const 0.008) (f32.mul (f32.min (f32.const 0.85) (local.get $bunch)) (f32.const 0.068))))
-                    (if (i32.eqz (i32.and (local.get $r) (i32.const 1)))
-                      (then (local.set $tz (f32.add (local.get $tz) (f32.mul (f32.min (f32.const 0.85) (local.get $bunch)) (f32.const 0.042)))))
-                    )
-                    (if (f32.lt (local.get $pmask) (f32.const 0.45))
-                      (then
-                        (local.set $cz (f32.add (local.get $cz) (f32.mul (f32.sub (local.get $tz) (local.get $cz)) (f32.const 0.22))))
-                      )
-                    )
-                    (local.set $cz (f32.min (f32.const 0.38) (f32.max (f32.const 0.0) (local.get $cz))))
-                    (f32.store offset=57344 (local.get $off) (local.get $cz))
-
-                    ;; Strong static skin friction prevents ANY slipping during JIGGLE or PRESS!
-                    (if (f32.lt (local.get $pmask) (f32.const 0.12))
-                      (then
-                        (f32.store offset=65536 (local.get $off)
-                          (f32.add (f32.load offset=65536 (local.get $off))
-                                   (f32.mul (f32.sub (local.get $cy) (f32.load offset=65536 (local.get $off))) (f32.const 0.85))))
-                        (f32.store offset=61440 (local.get $off)
-                          (f32.add (f32.load offset=61440 (local.get $off))
-                                   (f32.mul (f32.sub (f32.load offset=49152 (local.get $off)) (f32.load offset=61440 (local.get $off))) (f32.const 0.55))))
-                      )
-                    )
-                  )
-                )
-
-                (local.set $c (i32.add (local.get $c) (i32.const 1)))
-                (br $c_loop)
-              )
-            )
-            (local.set $r (i32.add (local.get $r) (i32.const 1)))
-            (br $r_loop)
+  (func $kick1 (param $sb i32) (param $sr i32) (param $c i32) (param $cols i32) (param $rows i32) (param $dzh f32) (param $dxh f32)
+    (local $so i32) (local $im f32)
+    (if (i32.and (i32.and (i32.ge_s (local.get $sr) (i32.const 1)) (i32.lt_s (local.get $sr) (i32.sub (local.get $rows) (i32.const 1))))
+                 (i32.and (i32.ge_s (local.get $c)  (i32.const 0)) (i32.lt_s (local.get $c)  (local.get $cols))))
+      (then
+        (local.set $so (i32.shl (i32.add (local.get $sb) (i32.add (i32.mul (local.get $sr) (local.get $cols)) (local.get $c))) (i32.const 2)))
+        (if (f32.ge (local.tee $im (f32.load offset=45056 (local.get $so))) (global.get $Z))
+          (then
+            (call $add_s (local.get $so) (i32.const 8) (f32.mul (local.get $dzh) (f32.max (f32.const 0.34) (local.get $im))))
+            (call $add_s (local.get $so) (i32.const 6) (f32.neg (f32.mul (local.get $dxh) (f32.max (global.get $Z) (local.get $im)))))
           )
         )
+      )
+    )
+  )
 
-        ;; Dynamic Skindentation following cuff height (relaxes if cuff is pulled away or torn)
+  (func $kick5 (param $sb i32) (param $sr i32) (param $c i32) (param $cols i32) (param $rows i32) (param $dzh f32) (param $dxh f32)
+    (call $kick1 (local.get $sb) (local.get $sr) (local.get $c) (local.get $cols) (local.get $rows) (local.get $dzh) (local.get $dxh))
+    (local.set $dzh (f32.mul (local.get $dzh) (f32.const 0.38)))
+    (local.set $dxh (f32.mul (local.get $dxh) (f32.const 0.38)))
+    (call $kick1 (local.get $sb) (i32.sub (local.get $sr) (i32.const 1)) (local.get $c) (local.get $cols) (local.get $rows) (local.get $dzh) (local.get $dxh))
+    (call $kick1 (local.get $sb) (i32.add (local.get $sr) (i32.const 1)) (local.get $c) (local.get $cols) (local.get $rows) (local.get $dzh) (local.get $dxh))
+    (call $kick1 (local.get $sb) (local.get $sr) (i32.sub (local.get $c) (i32.const 1)) (local.get $cols) (local.get $rows) (local.get $dzh) (local.get $dxh))
+    (call $kick1 (local.get $sb) (local.get $sr) (i32.add (local.get $c) (i32.const 1)) (local.get $cols) (local.get $rows) (local.get $dzh) (local.get $dxh))
+  )
+
+  (func $skindent (param $so i32) (param $w f32) (param $imz f32) (param $imxy f32) (param $midX f32) (param $kz f32) (param $kx f32)
+    (call $add_s  (local.get $so) (i32.const 2) (f32.mul (f32.mul (local.get $w) (local.get $imz)) (local.get $kz)))
+    (call $lerp_s (local.get $so) (i32.const 0) (local.get $midX) (f32.mul (f32.mul (local.get $w) (local.get $imxy)) (local.get $kx)))
+  )
+
+  ;; -------------------------------------------------------------------------
+  ;; 9. Two-Way Coupling: Wrap, Snap-Back Recoil, Skindentation & Creep Memory
+  ;; -------------------------------------------------------------------------
+  (func $couple_stocking_and_skin (param $h f32) (param $h2 f32) (param $inv_h f32) (param $inv_h2 f32)
+    (local $s_cols i32) (local $s_rows i32) (local $s_th_n i32)
+    (local $st_cols i32) (local $st_rows i32) (local $st_th_n i32)
+    (local $y_top f32) (local $y_bot f32) (local $y_span f32) (local $cuff_t f32)
+    (local $th i32) (local $sb i32) (local $stb i32) (local $r i32) (local $c i32) (local $p i32)
+    (local $cx f32) (local $cy f32) (local $cz f32) (local $pxc f32) (local $pzc f32)
+    (local $ivx f32) (local $ivy f32) (local $ivz f32) (local $pm f32)
+    (local $rf f32) (local $sr i32) (local $ft f32) (local $o0 i32) (local $o1 i32)
+    (local $skL f32) (local $targX f32) (local $pdx f32) (local $tz f32) (local $imp f32)
+    (local $cuff_y f32) (local $tight f32) (local $so i32) (local $imr f32) (local $imxy f32) (local $imz f32)
+    (local $dy f32) (local $midX f32) (local $w f32) (local $ts f32)
+    (local $a_sl f32) (local $a_mk f32) (local $aw_e f32) (local $aw_m f32) (local $aw_z f32)
+
+    (local.set $s_cols  (call $ci (i32.const 8)))
+    (local.set $s_rows  (call $ci (i32.const 9)))
+    (local.set $s_th_n  (i32.mul (local.get $s_cols) (local.get $s_rows)))
+    (local.set $st_cols (call $ci (i32.const 12)))
+    (local.set $st_rows (call $ci (i32.const 13)))
+    (local.set $st_th_n (i32.mul (local.get $st_cols) (local.get $st_rows)))
+    (local.set $cuff_t  (call $cf (i32.const 15)))
+    (local.set $y_top   (call $cf (i32.const 18)))
+    (local.set $y_bot   (call $cf (i32.const 19)))
+    (local.set $y_span  (f32.sub (local.get $y_top) (local.get $y_bot)))
+    (local.set $aw_e    (f32.mul (f32.const 0.000025) (local.get $inv_h2)))
+    (local.set $aw_m    (f32.mul (f32.const 0.000090) (local.get $inv_h2)))
+    (local.set $aw_z    (f32.mul (f32.const 0.000120) (local.get $inv_h2)))
+    (local.set $a_sl    (f32.div (local.get $h) (f32.add (f32.const 0.65) (local.get $h))))
+    (local.set $a_mk    (f32.div (local.get $h) (f32.add (f32.const 0.75) (local.get $h))))
+
+    (loop $th_loop
+      (local.set $sb  (i32.mul (local.get $th) (local.get $s_th_n)))
+      (local.set $stb (i32.mul (local.get $th) (local.get $st_th_n)))
+      (local.set $p   (i32.add (global.get $CB) (i32.shl (local.get $stb) (i32.const 2))))
+      (local.set $r   (i32.const 0))
+      (loop $r_loop
         (local.set $c (i32.const 0))
-        (block $sk_c_done
-          (loop $sk_c_loop
-            (br_if $sk_c_done (i32.ge_u (local.get $c) (local.get $st_cols)))
-            (local.set $off (i32.shl (i32.add (local.get $st_base) (local.get $c)) (i32.const 2)))
-            (local.set $cuff_y (f32.load offset=53248 (local.get $off)))
-            (local.set $tight
-              (f32.mul (local.get $cuff_tight)
-                (f32.mul
-                  (f32.max (f32.const 0.0) (f32.sub (f32.const 1.0) (f32.mul (f32.load offset=90112 (local.get $off)) (f32.const 0.90))))
-                  (f32.max (f32.const 0.0) (f32.sub (f32.const 1.0) (f32.load offset=98304 (local.get $off)))))))
+        (loop $c_loop
+          (if (f32.gt (f32.load offset=36864 (local.get $p)) (global.get $Z))
+            (then
+              (local.set $cx  (f32.load (local.get $p)))
+              (f32.store offset=4096 (local.get $p)
+                (local.tee $cy (call $clamp (f32.load offset=4096 (local.get $p)) (local.get $y_bot) (f32.sub (local.get $y_top) (f32.const 0.14)))))
+              (local.set $cz  (f32.load offset=8192  (local.get $p)))
+              (local.set $pxc (f32.load offset=24576 (local.get $p)))
+              (local.set $pzc (f32.load offset=32768 (local.get $p)))
+              (local.set $pm  (f32.load offset=61440 (local.get $p)))
 
-            (if (f32.gt (local.get $tight) (f32.const 0.01))
-              (then
-                (local.set $sr (i32.const 1))
-                (block $sk_r_done
-                  (loop $sk_r_loop
-                    (br_if $sk_r_done (i32.ge_u (local.get $sr) (i32.sub (local.get $s_rows) (i32.const 1))))
-                    (local.set $s_idx    (i32.add (local.get $s_base) (i32.add (i32.mul (local.get $sr) (local.get $s_cols)) (local.get $c))))
-                    (local.set $s_off    (i32.shl (local.get $s_idx) (i32.const 2)))
-                    (local.set $s_im_raw (f32.load offset=32768 (local.get $s_off)))
-                    (local.set $s_im_xy  (f32.max (f32.const 0.0) (local.get $s_im_raw)))
-                    (if (f32.ge (local.get $s_im_raw) (f32.const 0.0))
-                      (then (local.set $s_im_z (f32.max (f32.const 0.34) (local.get $s_im_raw))))
-                      (else (local.set $s_im_z (f32.const 0.0)))
-                    )
-                    (local.set $sy (f32.load offset=4096 (local.get $s_off)))
-                    (local.set $dy (f32.sub (local.get $sy) (local.get $cuff_y)))
+              (local.set $rf (call $clamp
+                (f32.mul (f32.div (f32.sub (local.get $y_top) (local.get $cy)) (local.get $y_span))
+                         (f32.convert_i32_s (i32.sub (local.get $s_rows) (i32.const 1))))
+                (global.get $Z) (f32.sub (f32.convert_i32_s (local.get $s_rows)) (f32.const 1.001))))
+              (local.set $sr (i32.trunc_f32_s (local.get $rf)))
+              (local.set $ft (f32.sub (local.get $rf) (f32.convert_i32_s (local.get $sr))))
 
-                    (local.set $o0 (i32.shl (i32.add (local.get $s_base) (i32.mul (local.get $sr) (local.get $s_cols))) (i32.const 2)))
-                    (local.set $o1 (i32.add (local.get $o0) (i32.shl (i32.sub (local.get $s_cols) (i32.const 1)) (i32.const 2))))
-                    (local.set $midX (f32.mul (f32.const 0.5) (f32.add (f32.load offset=24576 (local.get $o0)) (f32.load offset=24576 (local.get $o1)))))
+              (local.set $o0  (i32.shl (i32.add (local.get $sb) (i32.mul (local.get $sr) (local.get $s_cols))) (i32.const 2)))
+              (local.set $o1  (i32.add (local.get $o0) (i32.shl (local.get $s_cols) (i32.const 2))))
+              (local.set $skL (call $lerp_mem (local.get $o0) (local.get $o1) (local.get $ft)))
+              (local.set $so  (i32.shl (i32.sub (local.get $s_cols) (i32.const 1)) (i32.const 2)))
+              (local.set $targX (f32.add (local.get $skL) (f32.mul (f32.load offset=40960 (local.get $p))
+                (f32.sub (call $lerp_mem (i32.add (local.get $o0) (local.get $so)) (i32.add (local.get $o1) (local.get $so)) (local.get $ft)) (local.get $skL)))))
+              (local.set $tz (f32.add (f32.const 0.008) (f32.mul (f32.min (f32.const 0.85) (f32.load offset=49152 (local.get $p)))
+                (select (f32.const 0.068) (f32.const 0.110) (i32.and (local.get $r) (i32.const 1))))))
 
-                    (if (f32.lt (f32.abs (local.get $dy)) (f32.const 0.082))
-                      (then
-                        (local.set $w (f32.sub (f32.const 1.0) (f32.div (f32.abs (local.get $dy)) (f32.const 0.082))))
-                        (local.set $w (f32.mul (local.get $w) (local.get $w)))
-                        (f32.store offset=8192 (local.get $s_off)
-                          (f32.sub (f32.load offset=8192 (local.get $s_off)) (f32.mul (local.get $tight) (f32.mul (f32.mul (local.get $w) (local.get $s_im_z)) (f32.const 0.056)))))
-                        (f32.store offset=0 (local.get $s_off)
-                          (f32.add (f32.load offset=0 (local.get $s_off))
-                                   (f32.mul (f32.sub (local.get $midX) (f32.load offset=0 (local.get $s_off)))
-                                            (f32.mul (local.get $tight) (f32.mul (f32.mul (local.get $w) (local.get $s_im_xy)) (f32.const 0.052))))))
-                      )
-                    )
+              (local.set $ivx (f32.mul (f32.sub (local.get $cx) (local.get $pxc)) (local.get $inv_h)))
+              (local.set $ivy (f32.mul (f32.sub (local.get $cy) (f32.load offset=28672 (local.get $p))) (local.get $inv_h)))
+              (local.set $ivz (f32.mul (f32.sub (local.get $cz) (local.get $pzc)) (local.get $inv_h)))
+              (local.set $pdx (f32.sub (local.get $targX) (local.get $pxc)))
 
-                    (if (i32.and (f32.gt (local.get $dy) (f32.const 0.014)) (f32.lt (local.get $dy) (f32.const 0.22)))
-                      (then
-                        (local.set $w (f32.sub (f32.const 1.0) (f32.div (f32.abs (f32.sub (local.get $dy) (f32.const 0.115))) (f32.const 0.105))))
-                        (local.set $w (f32.mul (local.get $w) (local.get $w)))
-                        (f32.store offset=8192 (local.get $s_off)
-                          (f32.add (f32.load offset=8192 (local.get $s_off)) (f32.mul (local.get $tight) (f32.mul (f32.mul (local.get $w) (local.get $s_im_z)) (f32.const 0.038)))))
-                        (f32.store offset=0 (local.get $s_off)
-                          (f32.sub (f32.load offset=0 (local.get $s_off))
-                                   (f32.mul (f32.sub (local.get $midX) (f32.load offset=0 (local.get $s_off)))
-                                            (f32.mul (local.get $tight) (f32.mul (f32.mul (local.get $w) (local.get $s_im_xy)) (f32.const 0.036))))))
-                      )
-                    )
-
-                    (local.set $sr (i32.add (local.get $sr) (i32.const 1)))
-                    (br $sk_r_loop)
+              (if (i32.and (f32.lt (local.get $cz) (f32.const 0.06)) (f32.lt (local.get $pm) (f32.const 0.75)))
+                (then
+                  (local.set $so (i32.shl (i32.add (local.get $sb) (i32.add (i32.mul (local.get $sr) (local.get $s_cols)) (local.get $c))) (i32.const 2)))
+                  (if (f32.gt (local.tee $w (call $hypot2 (f32.sub (local.get $ivx) (f32.load offset=12288 (local.get $so)))
+                                                          (f32.sub (local.get $ivy) (f32.load offset=16384 (local.get $so))))) (f32.const 0.15))
+                    (then (call $max_at (i32.const 143468) (f32.min (global.get $ONE) (f32.mul (f32.sub (local.get $w) (f32.const 0.15)) (f32.const 0.60)))))
                   )
                 )
               )
-            )
-            (local.set $c (i32.add (local.get $c) (i32.const 1)))
-            (br $sk_c_loop)
-          )
-        )
 
-        (local.set $thigh (i32.add (local.get $thigh) (i32.const 1)))
-        (br $th_loop)
-      )
-    )
-  )
-
-  ;; -------------------------------------------------------------------------
-  ;; 8. Skin Surface Tension (Jacobi Laplacian on Z-depth)
-  ;; -------------------------------------------------------------------------
-  (func $smooth_skin_z
-    (local $cols i32)
-    (local $rows i32)
-    (local $n_bytes i32)
-    (local $off i32)
-    (local $thigh i32)
-    (local $base i32)
-    (local $r i32)
-    (local $c i32)
-    (local $idx i32)
-    (local $zc f32)
-    (local $avg f32)
-
-    (local.set $cols    (i32.load (i32.const 106528)))
-    (local.set $rows    (i32.load (i32.const 106532)))
-    (local.set $n_bytes (i32.shl (i32.load (i32.const 106496)) (i32.const 2)))
-
-    (local.set $off (i32.const 0))
-    (block $cp_done
-      (loop $cp_loop
-        (br_if $cp_done (i32.ge_u (local.get $off) (local.get $n_bytes)))
-        (v128.store offset=40960 (local.get $off) (v128.load offset=8192 (local.get $off)))
-        (local.set $off (i32.add (local.get $off) (i32.const 16)))
-        (br $cp_loop)
-      )
-    )
-
-    (local.set $thigh (i32.const 0))
-    (block $th_done
-      (loop $th_loop
-        (br_if $th_done (i32.ge_u (local.get $thigh) (i32.const 2)))
-        (local.set $base (i32.mul (local.get $thigh) (i32.mul (local.get $cols) (local.get $rows))))
-
-        (local.set $r (i32.const 1))
-        (block $r_done
-          (loop $r_loop
-            (br_if $r_done (i32.ge_u (local.get $r) (i32.sub (local.get $rows) (i32.const 1))))
-            (local.set $c (i32.const 1))
-            (block $c_done
-              (loop $c_loop
-                (br_if $c_done (i32.ge_u (local.get $c) (i32.sub (local.get $cols) (i32.const 1))))
-                (local.set $idx (i32.add (local.get $base) (i32.add (i32.mul (local.get $r) (local.get $cols)) (local.get $c))))
-                (local.set $off (i32.shl (local.get $idx) (i32.const 2)))
-
-                (local.set $zc (f32.load offset=40960 (local.get $off)))
-                (local.set $avg
-                  (f32.mul (f32.const 0.25)
-                    (f32.add
+              ;; Elastic Snap-Back Recoil onto Skin
+              (if (i32.and (f32.lt (local.get $pm) (f32.const 0.55))
+                           (i32.or (f32.gt (local.get $pm) (f32.const 0.02)) (f32.gt (local.get $pzc) (f32.add (local.get $tz) (f32.const 0.020)))))
+                (then
+                  (local.set $imp (f32.min (f32.const 3.0)
+                    (f32.mul
                       (f32.add
-                        (f32.load offset=40960 (i32.sub (local.get $off) (i32.const 4)))
-                        (f32.load offset=40960 (i32.add (local.get $off) (i32.const 4))))
-                      (f32.add
-                        (f32.load offset=40960 (i32.sub (local.get $off) (i32.shl (local.get $cols) (i32.const 2))))
-                        (f32.load offset=40960 (i32.add (local.get $off) (i32.shl (local.get $cols) (i32.const 2))))))))
-
-                (f32.store offset=8192 (local.get $off)
-                  (f32.add (local.get $zc) (f32.mul (f32.sub (local.get $avg) (local.get $zc)) (f32.const 0.28))))
-
-                (local.set $c (i32.add (local.get $c) (i32.const 1)))
-                (br $c_loop)
+                        (f32.mul (select (f32.max (global.get $Z) (f32.neg (local.get $ivz))) (global.get $Z)
+                                         (i32.and (f32.gt (local.get $pzc) (f32.add (local.get $tz) (f32.const 0.018)))
+                                                  (f32.lt (local.get $cz)  (f32.add (local.get $tz) (f32.const 0.052))))) (f32.const 1.15))
+                        (f32.mul (select (f32.abs (local.get $ivx)) (global.get $Z)
+                                         (i32.and (i32.and (f32.lt (f32.abs (f32.sub (local.get $targX) (local.get $cx))) (f32.const 0.08))
+                                                           (f32.gt (f32.abs (local.get $pdx)) (f32.const 0.018)))
+                                                  (f32.gt (f32.mul (local.get $pdx) (local.get $ivx)) (global.get $Z)))) (f32.const 0.55)))
+                      (select (f32.const 1.8) (f32.const 0.75) (i32.le_u (local.get $r) (i32.const 2))))))
+                  (if (f32.gt (local.get $imp) (f32.const 0.22))
+                    (then
+                      (call $kick5 (local.get $sb) (local.get $sr) (local.get $c) (local.get $s_cols) (local.get $s_rows)
+                        (f32.mul (f32.mul (local.get $imp) (f32.const 0.16)) (local.get $h))
+                        (f32.mul (f32.mul (local.get $ivx) (f32.const 0.12)) (local.get $h)))
+                      (if (f32.gt (local.tee $w (f32.min (global.get $ONE) (f32.mul (local.get $imp) (f32.const 0.28)))) (f32.load offset=104 (global.get $CFG)))
+                        (then
+                          (f32.store offset=104 (global.get $CFG) (local.get $w))
+                          (if (i32.eqz (i32.load offset=96 (global.get $CFG)))
+                            (then
+                              (f32.store offset=112 (global.get $CFG) (local.get $cx))
+                              (f32.store offset=116 (global.get $CFG) (local.get $cy))
+                            )
+                          )
+                        )
+                      )
+                      (call $lerp_s (local.get $p) (i32.const 8) (local.get $cz) (f32.const 0.80))
+                      (call $lerp_s (local.get $p) (i32.const 6) (local.get $cx) (f32.const 0.70))
+                    )
+                  )
+                )
               )
+
+              ;; XPBD-compliant X contour wrap + Z hug
+              (local.set $w (f32.mul (f32.max (global.get $Z) (f32.sub (global.get $ONE) (local.get $pm)))
+                                     (f32.max (f32.const 0.05) (f32.sub (global.get $ONE) (f32.mul (f32.load offset=53248 (local.get $p)) (f32.const 0.90))))))
+              (call $lerp_s (local.get $p) (i32.const 0) (local.get $targX)
+                (f32.div (local.get $w) (f32.add (local.get $w)
+                  (select (local.get $aw_e) (local.get $aw_m) (i32.or (i32.eqz (local.get $c)) (i32.eq (local.get $c) (i32.sub (local.get $st_cols) (i32.const 1))))))))
+              (if (f32.lt (local.get $pm) (f32.const 0.55))
+                (then
+                  (local.set $w (f32.div (f32.sub (f32.const 0.55) (local.get $pm)) (f32.const 0.55)))
+                  (local.set $cz (f32.add (local.get $cz) (f32.mul (f32.sub (local.get $tz) (local.get $cz)) (f32.div (local.get $w) (f32.add (local.get $w) (local.get $aw_z))))))
+                )
+              )
+              (f32.store offset=8192 (local.get $p) (call $clamp (local.get $cz) (global.get $Z) (f32.const 0.38)))
             )
-            (local.set $r (i32.add (local.get $r) (i32.const 1)))
-            (br $r_loop)
+          )
+          (local.set $p (i32.add (local.get $p) (i32.const 4)))
+          (br_if $c_loop (i32.lt_u (local.tee $c (i32.add (local.get $c) (i32.const 1))) (local.get $st_cols)))
+        )
+        (br_if $r_loop (i32.lt_u (local.tee $r (i32.add (local.get $r) (i32.const 1))) (local.get $st_rows)))
+      )
+
+      ;; Dynamic Skindentation + Viscoelastic Cuff Memory Charge
+      (local.set $c (i32.const 0))
+      (local.set $p (i32.add (global.get $CB) (i32.shl (local.get $stb) (i32.const 2))))
+      (loop $sk_c
+        (local.set $cuff_y (f32.load offset=4096 (local.get $p)))
+        (local.set $tight
+          (f32.mul (local.get $cuff_t)
+            (f32.mul (f32.max (global.get $Z) (f32.sub (global.get $ONE) (f32.mul (f32.load offset=53248 (local.get $p)) (f32.const 0.90))))
+                     (f32.max (global.get $Z) (f32.sub (global.get $ONE) (f32.load offset=61440 (local.get $p)))))))
+        (if (f32.gt (local.get $tight) (f32.const 0.01))
+          (then
+            (local.set $sr (i32.const 1))
+            (loop $sk_r
+              (local.set $so (i32.shl (i32.add (local.get $sb) (i32.add (i32.mul (local.get $sr) (local.get $s_cols)) (local.get $c))) (i32.const 2)))
+              (if (f32.lt (f32.abs (local.tee $dy (f32.sub (f32.load offset=4096 (local.get $so)) (local.get $cuff_y)))) (f32.const 0.22))
+                (then
+                  (local.set $imr  (f32.load offset=45056 (local.get $so)))
+                  (local.set $imxy (f32.max (global.get $Z) (local.get $imr)))
+                  (local.set $imz  (select (f32.max (f32.const 0.34) (local.get $imr)) (global.get $Z) (f32.ge (local.get $imr) (global.get $Z))))
+                  (local.set $o0   (i32.shl (i32.add (local.get $sb) (i32.mul (local.get $sr) (local.get $s_cols))) (i32.const 2)))
+                  (local.set $midX (f32.mul (global.get $HALF) (f32.add (f32.load offset=36864 (local.get $o0))
+                                     (f32.load offset=36864 (i32.add (local.get $o0) (i32.shl (i32.sub (local.get $s_cols) (i32.const 1)) (i32.const 2)))))))
+
+                  (if (f32.lt (f32.abs (local.get $dy)) (f32.const 0.082))
+                    (then
+                      (local.set $w (f32.mul (local.get $tight) (call $fall2 (local.get $dy) (f32.const 0.082))))
+                      (call $skindent (local.get $so) (local.get $w) (local.get $imz) (local.get $imxy) (local.get $midX)
+                        (f32.mul (f32.const -201.6) (local.get $h2)) (f32.mul (f32.const 187.2) (local.get $h2)))
+                      (if (f32.gt (local.get $tight) (f32.const 0.1))
+                        (then
+                          (if (f32.lt (local.tee $ts (f32.mul (f32.const -0.11) (f32.mul (local.get $w) (local.get $imz)))) (f32.load offset=61440 (local.get $so)))
+                            (then (call $lerp_s (local.get $so) (i32.const 15) (local.get $ts) (local.get $a_sl)))
+                          )
+                          (if (f32.gt (local.tee $ts (f32.min (global.get $ONE) (f32.mul (local.get $w) (f32.const 1.15)))) (f32.load offset=65536 (local.get $so)))
+                            (then (call $lerp_s (local.get $so) (i32.const 16) (local.get $ts) (local.get $a_mk)))
+                          )
+                        )
+                      )
+                    )
+                  )
+                  (if (f32.gt (local.get $dy) (f32.const 0.014))
+                    (then
+                      (call $skindent (local.get $so) (f32.mul (local.get $tight) (call $fall2 (f32.sub (local.get $dy) (f32.const 0.115)) (f32.const 0.105)))
+                        (local.get $imz) (local.get $imxy) (local.get $midX)
+                        (f32.mul (f32.const 136.8) (local.get $h2)) (f32.mul (f32.const -129.6) (local.get $h2)))
+                    )
+                  )
+                )
+              )
+              (br_if $sk_r (i32.lt_u (local.tee $sr (i32.add (local.get $sr) (i32.const 1))) (i32.sub (local.get $s_rows) (i32.const 1))))
+            )
           )
         )
-        (local.set $thigh (i32.add (local.get $thigh) (i32.const 1)))
-        (br $th_loop)
+        (local.set $p (i32.add (local.get $p) (i32.const 4)))
+        (br_if $sk_c (i32.lt_u (local.tee $c (i32.add (local.get $c) (i32.const 1))) (local.get $st_cols)))
       )
+      (br_if $th_loop (i32.lt_u (local.tee $th (i32.add (local.get $th) (i32.const 1))) (i32.const 2)))
     )
   )
 
   ;; -------------------------------------------------------------------------
-  ;; Exported: Full two-layer physics step
+  ;; 10. SIMD128 XPBD Velocity Update: v = (pos - prev) / h + Static Friction
   ;; -------------------------------------------------------------------------
-  (func (export "step")
-    (local $iter i32)
-    (local $substeps i32)
+  (func $vel_ax (param $p i32) (param $ih v128) (param $sc v128) (param $lim f32) (param $m v128)
+    (v128.store offset=12288 (local.get $p)
+      (call $simd_cm (f32x4.mul (f32x4.mul (f32x4.sub (v128.load (local.get $p)) (v128.load offset=24576 (local.get $p))) (local.get $ih)) (local.get $sc))
+                     (local.get $lim) (local.get $m)))
+  )
 
-    (call $verlet_skin_simd)
-    (call $verlet_stocking_simd)
-    (call $apply_touches)
+  (func $update_velocities_simd (param $h f32) (param $inv_h f32)
+    (local $p i32) (local $end i32) (local $ih v128) (local $zv v128) (local $ov v128)
+    (local $fx v128) (local $fy v128) (local $im v128) (local $m1 v128) (local $m2 v128)
+    (local.set $ih  (f32x4.splat (local.get $inv_h)))
+    (local.set $zv  (f32x4.splat (global.get $Z)))
+    (local.set $ov  (f32x4.splat (global.get $ONE)))
+    (local.set $end (i32.shl (call $ci (i32.const 0)) (i32.const 2)))
+    (loop $s
+      (local.set $im (v128.load offset=45056 (local.get $p)))
+      (local.set $m1 (f32x4.gt (local.get $im) (local.get $zv)))
+      (call $vel_ax (local.get $p)                            (local.get $ih) (local.get $ov) (f32.const 3.2) (local.get $m1))
+      (call $vel_ax (i32.add (local.get $p) (i32.const 4096)) (local.get $ih) (local.get $ov) (f32.const 3.2) (local.get $m1))
+      (call $vel_ax (i32.add (local.get $p) (i32.const 8192)) (local.get $ih) (local.get $ov) (f32.const 6.0) (f32x4.ge (local.get $im) (local.get $zv)))
+      (br_if $s (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 16))) (local.get $end)))
+    )
+    (local.set $p   (global.get $CB))
+    (local.set $end (i32.add (global.get $CB) (i32.shl (call $ci (i32.const 10)) (i32.const 2))))
+    (local.set $fx  (call $inv1 (f32.const 38.0) (local.get $h)))
+    (local.set $fy  (call $inv1 (f32.const 85.0) (local.get $h)))
+    (loop $c
+      (local.set $m1 (f32x4.gt (v128.load offset=36864 (local.get $p)) (local.get $zv)))
+      (local.set $m2 (v128.and (f32x4.lt (v128.load offset=61440 (local.get $p)) (f32x4.splat (f32.const 0.12)))
+                               (f32x4.lt (v128.load offset=8192  (local.get $p)) (f32x4.splat (f32.const 0.035)))))
+      (call $vel_ax (local.get $p)                            (local.get $ih) (v128.bitselect (local.get $fx) (local.get $ov) (local.get $m2)) (f32.const 6.0) (local.get $m1))
+      (call $vel_ax (i32.add (local.get $p) (i32.const 4096)) (local.get $ih) (v128.bitselect (local.get $fy) (local.get $ov) (local.get $m2)) (f32.const 6.0) (local.get $m1))
+      (call $vel_ax (i32.add (local.get $p) (i32.const 8192)) (local.get $ih) (local.get $ov) (f32.const 6.0) (local.get $m1))
+      (br_if $c (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const 16))) (local.get $end)))
+    )
+  )
 
-    (local.set $substeps (i32.load (i32.const 106504)))
-    (local.set $iter (i32.const 0))
-    (block $s_done
-      (loop $s_loop
-        (br_if $s_done (i32.ge_u (local.get $iter) (local.get $substeps)))
-        (call $solve_skin_constraints (local.get $iter))
+  ;; -------------------------------------------------------------------------
+  ;; 11. Asynchronous Time-Propagating Ladder Runs (run_heads[32] at 147456)
+  ;; -------------------------------------------------------------------------
+  (func $cptr (param $th i32) (param $r i32) (param $c i32) (param $cols i32) (param $th_n i32) (result i32)
+    (i32.add (global.get $CB) (i32.shl (i32.add (i32.mul (local.get $th) (local.get $th_n)) (i32.add (i32.mul (local.get $r) (local.get $cols)) (local.get $c))) (i32.const 2)))
+  )
+
+  (func $update_runs (param $dt f32)
+    (local $i i32) (local $ptr i32) (local $cols i32) (local $th_n i32) (local $rows_f f32)
+    (local $act i32) (local $th i32) (local $col i32) (local $rf f32) (local $vel f32) (local $e f32)
+    (local $ri i32) (local $vp i32) (local $tens f32)
+
+    (local.set $cols   (call $ci (i32.const 12)))
+    (local.set $ri     (call $ci (i32.const 13)))
+    (local.set $th_n   (i32.mul (local.get $cols) (local.get $ri)))
+    (local.set $rows_f (f32.convert_i32_s (local.get $ri)))
+    (local.set $ptr    (i32.const 147456))
+
+    (loop $next
+      (if (i32.load (local.get $ptr))
+        (then
+          (local.set $th   (i32.load offset=4  (local.get $ptr)))
+          (local.set $col  (i32.load offset=8  (local.get $ptr)))
+          (local.set $rf   (f32.load offset=12 (local.get $ptr)))
+          (local.set $vel  (f32.load offset=20 (local.get $ptr)))
+          (local.set $e    (f32.load offset=24 (local.get $ptr)))
+          (local.set $vp   (call $cptr (local.get $th) (i32.trunc_f32_s (call $clamp (local.get $rf) (global.get $Z) (f32.sub (local.get $rows_f) (global.get $ONE))))
+                                       (local.get $col) (local.get $cols) (local.get $th_n)))
+          (local.set $tens (f32.load offset=65536 (local.get $vp)))
+
+          (if (i32.or (f32.gt (local.get $tens) (f32.const 2.8)) (f32.gt (f32.load offset=45056 (local.get $vp)) (f32.const 0.28)))
+            (then
+              (local.set $vel (f32.min (f32.const 22.0) (f32.add (local.get $vel) (f32.mul (f32.const 26.0) (local.get $dt)))))
+              (local.set $e   (f32.min (global.get $ONE) (f32.add (local.get $e)   (f32.mul (f32.const 1.4)  (local.get $dt)))))
+            )
+            (else
+              (local.set $vel (f32.max (global.get $Z) (f32.sub (local.get $vel) (f32.mul (f32.const 14.0) (local.get $dt)))))
+              (local.set $e   (f32.sub (local.get $e) (f32.mul (f32.const 2.1) (local.get $dt))))
+            )
+          )
+
+          (local.set $rf (f32.add (local.get $rf) (f32.mul (f32.mul (f32.load offset=16 (local.get $ptr)) (local.get $vel)) (local.get $dt))))
+          (if (i32.or (f32.lt (local.get $rf) (global.get $Z)) (i32.or (f32.ge (local.get $rf) (local.get $rows_f)) (f32.le (local.get $e) (f32.const 0.02))))
+            (then (i32.store (local.get $ptr) (i32.const 0)))
+            (else
+              (local.set $act (i32.add (local.get $act) (i32.const 1)))
+              (if (i32.ne (local.tee $ri (i32.trunc_f32_s (local.get $rf))) (i32.load offset=28 (local.get $ptr)))
+                (then
+                  (local.set $vp (call $cptr (local.get $th) (local.get $ri) (local.get $col) (local.get $cols) (local.get $th_n)))
+                  (call $max_s (local.get $vp) (i32.const 14) (call $clamp (f32.add (f32.const 0.45) (f32.mul (local.get $e) (f32.const 0.55))) (f32.const 0.45) (global.get $ONE)))
+                  (if (f32.gt (local.get $tens) (f32.const 4.5))
+                    (then
+                      (call $add_cap1 (i32.add (local.get $vp) (i32.const 53248)) (f32.const 0.14))
+                      (if (i32.lt_u (i32.add (local.get $col) (i32.const 1)) (local.get $cols)) (then (call $add_cap1 (i32.add (local.get $vp) (i32.const 57348)) (f32.const 0.32))))
+                      (if (i32.gt_u (local.get $col) (i32.const 0))                            (then (call $add_cap1 (i32.add (local.get $vp) (i32.const 57340)) (f32.const 0.32))))
+                    )
+                  )
+                  (drop (call $inc_cfg (i32.const 25)))
+                  (i32.store offset=28 (local.get $ptr) (local.get $ri))
+                )
+              )
+              (f32.store offset=12 (local.get $ptr) (local.get $rf))
+              (f32.store offset=20 (local.get $ptr) (local.get $vel))
+              (f32.store offset=24 (local.get $ptr) (local.get $e))
+            )
+          )
+        )
+      )
+      (local.set $ptr (i32.add (local.get $ptr) (i32.const 32)))
+      (br_if $next (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 32)))
+    )
+    (i32.store offset=120 (global.get $CFG) (local.get $act))
+  )
+
+  ;; -------------------------------------------------------------------------
+  ;; 12. Skin Surface Tension (FPS-Independent Jacobi Laplacian on Z-depth)
+  ;; -------------------------------------------------------------------------
+  (func $smooth_skin_z (param $dt f32)
+    (local $cols i32) (local $rows i32) (local $c4 i32) (local $end i32)
+    (local $off i32) (local $th i32) (local $base i32) (local $r i32) (local $c i32) (local $w f32)
+    (local.set $cols (call $ci (i32.const 8)))
+    (local.set $rows (call $ci (i32.const 9)))
+    (local.set $c4   (i32.shl (local.get $cols) (i32.const 2)))
+    (local.set $end  (i32.shl (call $ci (i32.const 0)) (i32.const 2)))
+    (local.set $w    (f32.min (f32.const 0.40) (f32.div (f32.mul (f32.const 22.0) (local.get $dt))
+                                                        (f32.add (global.get $ONE) (f32.mul (f32.const 22.0) (local.get $dt))))))
+    (loop $cp
+      (v128.store offset=53248 (local.get $off) (v128.load offset=8192 (local.get $off)))
+      (br_if $cp (i32.lt_u (local.tee $off (i32.add (local.get $off) (i32.const 16))) (local.get $end)))
+    )
+    (loop $th_loop
+      (local.set $base (i32.mul (local.get $th) (i32.mul (local.get $cols) (local.get $rows))))
+      (local.set $r (i32.const 1))
+      (loop $r_loop
+        (local.set $c (i32.const 1))
+        (local.set $off (i32.shl (i32.add (local.get $base) (i32.add (i32.mul (local.get $r) (local.get $cols)) (i32.const 1))) (i32.const 2)))
+        (loop $c_loop
+          (call $lerp_s (local.get $off) (i32.const 2)
+            (f32.mul (f32.const 0.25)
+              (f32.add (f32.add (f32.load offset=53244 (local.get $off)) (f32.load offset=53252 (local.get $off)))
+                       (f32.add (f32.load offset=53248 (i32.sub (local.get $off) (local.get $c4)))
+                                (f32.load offset=53248 (i32.add (local.get $off) (local.get $c4))))))
+            (local.get $w))
+          (local.set $off (i32.add (local.get $off) (i32.const 4)))
+          (br_if $c_loop (i32.lt_u (local.tee $c (i32.add (local.get $c) (i32.const 1))) (i32.sub (local.get $cols) (i32.const 1))))
+        )
+        (br_if $r_loop (i32.lt_u (local.tee $r (i32.add (local.get $r) (i32.const 1))) (i32.sub (local.get $rows) (i32.const 1))))
+      )
+      (br_if $th_loop (i32.lt_u (local.tee $th (i32.add (local.get $th) (i32.const 1))) (i32.const 2)))
+    )
+  )
+
+  ;; -------------------------------------------------------------------------
+  ;; Exported: Full FPS-Independent XPBD Two-Layer Physics Step
+  ;; -------------------------------------------------------------------------
+  (func (export "step") (param $dt f32)
+    (local $substeps i32) (local $iters i32) (local $sub i32) (local $iter i32)
+    (local $h f32) (local $h2 f32) (local $inv_h f32) (local $inv_h2 f32) (local $inv_sub f32)
+    (local $off i32) (local $end i32) (local $z v128)
+
+    (if (f32.ne (local.get $dt) (local.get $dt)) (then (local.set $dt (f32.const 0.0166667))))
+    (local.set $dt (call $clamp (local.get $dt) (f32.const 0.002) (f32.const 0.033)))
+
+    (if (i32.le_s (local.tee $substeps (call $ci (i32.const 2))) (i32.const 0)) (then (local.set $substeps (i32.const 4))))
+    (if (i32.gt_s (local.get $substeps) (i32.const 16)) (then (local.set $substeps (i32.const 16))))
+    (if (i32.le_s (local.tee $iters (call $ci (i32.const 21))) (i32.const 0)) (then (local.set $iters (i32.const 2))))
+    (if (i32.gt_s (local.get $iters) (i32.const 8)) (then (local.set $iters (i32.const 8))))
+
+    (local.set $inv_sub (f32.div (global.get $ONE) (f32.convert_i32_s (local.get $substeps))))
+    (local.set $h       (f32.mul (local.get $dt) (local.get $inv_sub)))
+    (local.set $h2      (f32.mul (local.get $h)  (local.get $h)))
+    (local.set $inv_h   (f32.div (global.get $ONE) (local.get $h)))
+    (local.set $inv_h2  (f32.mul (local.get $inv_h) (local.get $inv_h)))
+
+    (local.set $z (f32x4.splat (global.get $Z)))
+    (v128.store offset=88  (global.get $CFG) (local.get $z))
+    (f32.store  offset=104 (global.get $CFG) (global.get $pending_slap))
+    (global.set $pending_slap (global.get $Z))
+    (f32.store  offset=108 (global.get $CFG) (global.get $Z))
+    (i32.store  offset=120 (global.get $CFG) (i32.const 0))
+    (i32.store  offset=124 (global.get $CFG) (i32.const 0))
+
+    (local.set $end (i32.shl (call $ci (i32.const 10)) (i32.const 2)))
+    (loop $zc
+      (v128.store offset=135168 (local.get $off) (local.get $z))
+      (br_if $zc (i32.lt_u (local.tee $off (i32.add (local.get $off) (i32.const 16))) (local.get $end)))
+    )
+
+    (call $check_edge_unzip (local.get $dt))
+
+    (loop $sub_loop
+      (call $predict_skin_simd     (local.get $h))
+      (call $predict_stocking_simd (local.get $h))
+      (call $apply_touches (local.get $h2) (local.get $inv_h2) (local.get $dt) (local.get $inv_sub))
+      (call $reset_lambdas)
+      (local.set $iter (i32.const 0))
+      (loop $it_loop
+        (call $solve_skin_constraints (local.get $iter) (local.get $h2) (local.get $inv_h2))
         (call $solve_thigh_collision)
-        (call $solve_stocking_constraints (local.get $iter))
-        (local.set $iter (i32.add (local.get $iter) (i32.const 1)))
-        (br $s_loop)
+        (call $solve_stocking_constraints
+          (i32.eq (i32.add (local.get $iter) (i32.const 1)) (local.get $iters))
+          (i32.eqz (local.get $sub))
+          (i32.eq (i32.add (local.get $sub)  (i32.const 1)) (local.get $substeps))
+          (local.get $inv_h2) (local.get $dt))
+        (br_if $it_loop (i32.lt_u (local.tee $iter (i32.add (local.get $iter) (i32.const 1))) (local.get $iters)))
       )
+      (call $couple_stocking_and_skin (local.get $h) (local.get $h2) (local.get $inv_h) (local.get $inv_h2))
+      (call $update_velocities_simd   (local.get $h) (local.get $inv_h))
+      (br_if $sub_loop (i32.lt_u (local.tee $sub (i32.add (local.get $sub) (i32.const 1))) (local.get $substeps)))
     )
 
-    (call $couple_stocking_and_skin)
-    (call $smooth_skin_z)
+    (call $update_runs   (local.get $dt))
+    (call $smooth_skin_z (local.get $dt))
   )
 
   ;; -------------------------------------------------------------------------
-  ;; Exported: Fleshy wave around stationary femur bone (stockings stay put!)
+  ;; Exported: FPS-Independent Fleshy Velocity Impulse around Rigid Femur
   ;; -------------------------------------------------------------------------
   (func (export "slap_impulse") (param $tx f32) (param $ty f32) (param $power f32)
-    (local $off i32)
-    (local $n_bytes i32)
-    (local $im f32)
-    (local $rx f32)
-    (local $ry f32)
-    (local $d f32)
-    (local $w f32)
-
-    (local.set $n_bytes (i32.shl (i32.load (i32.const 106496)) (i32.const 2)))
-    (local.set $off (i32.const 0))
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $off) (local.get $n_bytes)))
-        (local.set $im (f32.max (f32.const 0.0) (f32.load offset=32768 (local.get $off))))
-        (if (f32.gt (local.get $im) (f32.const 0.0))
-          (then
-            (local.set $rx (f32.sub (f32.load offset=0 (local.get $off)) (local.get $tx)))
-            (local.set $ry (f32.sub (f32.load offset=4096 (local.get $off)) (local.get $ty)))
-            (local.set $d  (f32.sqrt (f32.add (f32.mul (local.get $rx) (local.get $rx)) (f32.mul (local.get $ry) (local.get $ry)))))
-            (if (f32.lt (local.get $d) (f32.const 0.62))
-              (then
-                (local.set $w (f32.sub (f32.const 1.0) (f32.div (local.get $d) (f32.const 0.62))))
-                (local.set $w (f32.mul (f32.mul (local.get $w) (local.get $w)) (local.get $im)))
-                (f32.store offset=12288 (local.get $off)
-                  (f32.sub (f32.load offset=12288 (local.get $off))
-                           (f32.mul (local.get $w) (f32.mul (local.get $power) (f32.const 0.045)))))
-                (f32.store offset=20480 (local.get $off)
-                  (f32.add (f32.load offset=20480 (local.get $off))
-                           (f32.mul (local.get $w) (f32.mul (f32.abs (local.get $power)) (f32.const 0.15)))))
-              )
+    (local $off i32) (local $end i32) (local $im f32) (local $d f32) (local $w f32) (local $imp f32)
+    (local.set $end (i32.shl (call $ci (i32.const 0)) (i32.const 2)))
+    (loop $next
+      (if (f32.gt (local.tee $im (f32.load offset=45056 (local.get $off))) (global.get $Z))
+        (then
+          (if (f32.lt (local.tee $d (call $hypot2 (f32.sub (f32.load (local.get $off)) (local.get $tx))
+                                                  (f32.sub (f32.load offset=4096 (local.get $off)) (local.get $ty)))) (f32.const 0.62))
+            (then
+              (local.set $w (f32.mul (call $fall2 (local.get $d) (f32.const 0.62)) (local.get $im)))
+              (call $add_s (local.get $off) (i32.const 3) (f32.mul (local.get $w) (f32.mul (local.get $power) (f32.const 2.7))))
+              (call $add_s (local.get $off) (i32.const 5) (f32.neg (f32.mul (local.get $w) (f32.mul (f32.abs (local.get $power)) (f32.const 6.5)))))
             )
           )
         )
-        (local.set $off (i32.add (local.get $off) (i32.const 4)))
-        (br $next)
       )
+      (br_if $next (i32.lt_u (local.tee $off (i32.add (local.get $off) (i32.const 4))) (local.get $end)))
     )
+    (local.set $imp (f32.min (global.get $ONE) (f32.mul (f32.abs (local.get $power)) (f32.const 0.65))))
+    (call $max_at (i32.const 143464) (local.get $imp))
+    (global.set $pending_slap (f32.max (global.get $pending_slap) (local.get $imp)))
+    (f32.store offset=112 (global.get $CFG) (local.get $tx))
+    (f32.store offset=116 (global.get $CFG) (local.get $ty))
   )
 )
