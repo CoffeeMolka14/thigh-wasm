@@ -1,40 +1,51 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ru">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>WASM SIMD128 — 2.5D Soft Tissue Sim</title>
+<title>WASM SIMD128 — 2.5D Thighs & Sheer Nylon</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   html, body {
     width: 100%; height: 100%; overflow: hidden;
-    background: #0d0b0f; color: #f3ece8;
+    background: #0b090e; color: #f3ece8;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     touch-action: none; user-select: none; -webkit-user-select: none;
   }
   canvas { display: block; width: 100%; height: 100%; touch-action: none; }
   #hud {
-    position: fixed; top: 12px; left: 12px; pointer-events: none;
-    background: rgba(16, 13, 20, 0.72); backdrop-filter: blur(8px);
-    border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 10px;
-    padding: 8px 11px; font-size: 11px; line-height: 1.5;
+    position: fixed; top: 10px; left: 10px; pointer-events: none;
+    background: rgba(14, 11, 18, 0.72); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 10px;
+    padding: 7px 10px; font-size: 10.5px; line-height: 1.48;
   }
-  #hud .accent { color: #ff8fa3; font-weight: 700; }
+  #hud .accent { color: #ff7ea0; font-weight: 700; }
   #hud .ok { color: #7ef29d; }
-  #controls {
-    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
-    display: flex; gap: 6px; padding: 6px;
-    background: rgba(16, 13, 20, 0.78); backdrop-filter: blur(10px);
-    border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 14px;
+  #hud .warn { color: #ffb86c; }
+  #dock {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
+    width: max-content; max-width: calc(100vw - 16px);
+  }
+  .row {
+    display: flex; gap: 5px; padding: 5px;
+    background: rgba(14, 11, 18, 0.82); backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.11); border-radius: 13px;
   }
   button {
     background: rgba(255, 255, 255, 0.06); color: #ddd;
-    border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 9px;
-    padding: 8px 12px; font-family: inherit; font-size: 11px; font-weight: 600;
-    cursor: pointer; transition: 0.15s;
+    border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 8px;
+    padding: 7px 11px; font-family: inherit; font-size: 11px; font-weight: 600;
+    cursor: pointer; transition: 0.12s; white-space: nowrap;
   }
-  button.active { background: #ff6b8b; color: #0d0b0f; border-color: #ff8fa3; }
+  button.mode-press.active { background: #ff7ea0; color: #0b090e; border-color: #ffa3bb; }
+  button.mode-pinch.active { background: #b784ff; color: #0b090e; border-color: #d0adff; }
+  button.view.active { background: #e8e2ee; color: #0b090e; border-color: #fff; }
   button:active { transform: scale(0.95); }
+  #hint {
+    font-size: 10px; color: rgba(243, 236, 232, 0.58);
+    text-align: center; pointer-events: none;
+  }
   #err {
     position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
     padding: 24px; text-align: center; background: #120d14; color: #ff7b7b; font-size: 13px;
@@ -48,14 +59,22 @@
   <div><span class="accent">HAND-WRITTEN .WAT</span> · SIMD128</div>
   <div id="stat-bin">physics.wasm: loading...</div>
   <div id="stat-perf">step: <span class="ok">0.00 ms</span> · 60 fps</div>
-  <div id="stat-mesh">520 verts · 2834 springs</div>
+  <div id="stat-mesh">1664 verts · torn: <span class="warn">0</span></div>
 </div>
 
-<div id="controls">
-  <button id="btn-full" class="active">2.5D</button>
-  <button id="btn-norm">NORMALS</button>
-  <button id="btn-wire">WIRE</button>
-  <button id="btn-slap">JIGGLE</button>
+<div id="dock">
+  <div id="hint">Нажми и сожми — или переключись на Щипок, чтобы стянуть / порвать капрон</div>
+  <div class="row">
+    <button id="btn-press" class="mode-press active">НАЖАТЬ</button>
+    <button id="btn-pinch" class="mode-pinch">ЩИПОК · ЧУЛОК</button>
+    <button id="btn-reset">СБРОС</button>
+  </div>
+  <div class="row">
+    <button id="btn-full" class="view active">2.5D</button>
+    <button id="btn-norm" class="view">NORM</button>
+    <button id="btn-wire" class="view">WIRE</button>
+    <button id="btn-slap">JIGGLE</button>
+  </div>
 </div>
 
 <div id="err"></div>
@@ -67,9 +86,8 @@
 
   const canvas = document.getElementById('gl');
   const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
-  if (!gl) return showErr('WebGL2 is not supported in this browser.');
+  if (!gl) return showErr('WebGL2 не поддерживается этим браузером.');
 
-  // --- Load hand-written WASM SIMD128 solver ---
   let wasm, wasmBytes;
   try {
     const resp = await fetch('./physics.wasm');
@@ -79,227 +97,517 @@
     const mod = await WebAssembly.instantiate(buf);
     wasm = mod.instance.exports;
   } catch (e) {
-    return showErr('Failed to load physics.wasm (SIMD128): ' + e.message);
+    return showErr('Ошибка загрузки physics.wasm (SIMD128): ' + e.message);
   }
 
   document.getElementById('stat-bin').textContent =
     `physics.wasm: ${(wasmBytes / 1024).toFixed(2)} KB (${wasmBytes} B)`;
 
-  // --- Linear memory views matching physics.wat SoA layout ---
+  // --- Memory layout matching physics.wat ---
   const mem = wasm.memory.buffer;
-  const COLS = 13, ROWS = 20;
-  const THIGH_N = COLS * ROWS; // 260
-  const N = THIGH_N * 2;       // 520 (divisible by 4 for f32x4)
+  const S_COLS = 16, S_ROWS = 28;
+  const S_THIGH = S_COLS * S_ROWS; // 448
+  const S_N = S_THIGH * 2;         // 896
 
-  const posX      = new Float32Array(mem, 0,     N);
-  const posY      = new Float32Array(mem, 2560,  N);
-  const posZ      = new Float32Array(mem, 5120,  N);
-  const oldX      = new Float32Array(mem, 7680,  N);
-  const oldY      = new Float32Array(mem, 10240, N);
-  const oldZ      = new Float32Array(mem, 12800, N);
-  const restX     = new Float32Array(mem, 15360, N);
-  const restY     = new Float32Array(mem, 17920, N);
-  const invMass   = new Float32Array(mem, 20480, N);
-  const stiffHome = new Float32Array(mem, 23040, N);
-  const touches   = new Float32Array(mem, 25600, 32); // 4 slots * 8 floats
-  const cfgI32    = new Int32Array(mem,   25856, 10);
-  const cfgF32    = new Float32Array(mem, 25856, 10);
-  const cDV       = new DataView(mem,     28672);
+  const C_COLS = 16, C_ROWS = 24;
+  const C_THIGH = C_COLS * C_ROWS; // 384
+  const C_N = C_THIGH * 2;         // 768
 
-  // --- Parametric anatomical thigh silhouette ---
+  const Y_TOP = 0.96, Y_BOT = -0.96;
+
+  // Skin SoA views
+  const sPosX      = new Float32Array(mem, 0,     S_N);
+  const sPosY      = new Float32Array(mem, 4096,  S_N);
+  const sPosZ      = new Float32Array(mem, 8192,  S_N);
+  const sOldX      = new Float32Array(mem, 12288, S_N);
+  const sOldY      = new Float32Array(mem, 16384, S_N);
+  const sOldZ      = new Float32Array(mem, 20480, S_N);
+  const sRestX     = new Float32Array(mem, 24576, S_N);
+  const sRestY     = new Float32Array(mem, 28672, S_N);
+  const sInvMass   = new Float32Array(mem, 32768, S_N);
+  const sStiffHome = new Float32Array(mem, 36864, S_N);
+  const sFlush     = new Float32Array(mem, 45056, S_N);
+
+  // Stocking SoA views
+  const cPosX    = new Float32Array(mem, 49152, C_N);
+  const cPosY    = new Float32Array(mem, 53248, C_N);
+  const cPosZ    = new Float32Array(mem, 57344, C_N);
+  const cOldX    = new Float32Array(mem, 61440, C_N);
+  const cOldY    = new Float32Array(mem, 65536, C_N);
+  const cOldZ    = new Float32Array(mem, 69632, C_N);
+  const cInvMass = new Float32Array(mem, 73728, C_N);
+  const cUParam  = new Float32Array(mem, 77824, C_N);
+  const cStretch = new Float32Array(mem, 81920, C_N);
+  const cBunch   = new Float32Array(mem, 86016, C_N);
+  const cTear    = new Float32Array(mem, 90112, C_N);
+  const cRestY   = new Float32Array(mem, 94208, C_N);
+
+  const touches  = new Float32Array(mem, 98304, 32);
+  const cfgI32   = new Int32Array(mem,   98560, 20);
+  const cfgF32   = new Float32Array(mem, 98560, 20);
+  const sCDV     = new DataView(mem,     131072);
+  const cCDV     = new DataView(mem,     262144);
+
+  // --- Natural anatomical thigh contour ---
   const smoothstep = (e0, e1, x) => {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
     return t * t * (3 - 2 * t);
   };
-  const outerAbsX = (v) => 0.62 + 0.115 * Math.exp(-Math.pow((v - 0.18) / 0.28, 2)) - 0.23 * Math.pow(v, 1.45);
-  const innerAbsX = (v) => 0.016 + 0.056 * smoothstep(0.16, 0.66, v) + 0.014 * Math.sin(v * Math.PI);
+  // Fuller hip curve at upper third, graceful taper into knee with slight lower contour
+  const outerAbsX = (v) =>
+    0.66 + 0.125 * Math.exp(-Math.pow((v - 0.16) / 0.27, 2))
+         - 0.27 * Math.pow(v, 1.38)
+         + 0.018 * Math.exp(-Math.pow((v - 0.88) / 0.11, 2));
 
-  const baseZ = new Float32Array(N);
-  const uvArr = new Float32Array(N * 2);
+  // Inner thighs softly kiss in upper third, then gracefully part toward knee
+  const innerAbsX = (v) =>
+    0.005 + 0.068 * smoothstep(0.22, 0.78, v)
+          + 0.018 * Math.exp(-Math.pow((v - 0.87) / 0.12, 2));
 
-  for (let thigh = 0; thigh < 2; thigh++) {
-    const base = thigh * THIGH_N;
-    for (let r = 0; r < ROWS; r++) {
-      const v = r / (ROWS - 1);
-      const y = 0.88 - v * 1.76;
-      const oX = outerAbsX(v);
-      const iX = innerAbsX(v);
-      const leftX  = thigh === 0 ? -oX : iX;
-      const rightX = thigh === 0 ? -iX : oX;
-      const halfW  = (rightX - leftX) * 0.5;
+  const sBaseZ = new Float32Array(S_N);
+  const sUV    = new Float32Array(S_N * 2);
+  const sLineEdges = [];
 
-      for (let c = 0; c < COLS; c++) {
-        const u = c / (COLS - 1); // Always runs left -> right across each thigh
-        const idx = base + r * COLS + c;
-        const x = leftX + u * (rightX - leftX);
+  // Initialize Skin Mesh
+  const initSkin = () => {
+    for (let thigh = 0; thigh < 2; thigh++) {
+      const base = thigh * S_THIGH;
+      for (let r = 0; r < S_ROWS; r++) {
+        const v = r / (S_ROWS - 1);
+        const y = Y_TOP - v * (Y_TOP - Y_BOT);
+        const oX = outerAbsX(v);
+        const iX = innerAbsX(v);
+        const leftX  = thigh === 0 ? -oX : iX;
+        const rightX = thigh === 0 ? -iX : oX;
+        const halfW  = (rightX - leftX) * 0.5;
 
-        posX[idx] = oldX[idx] = restX[idx] = x;
-        posY[idx] = oldY[idx] = restY[idx] = y;
-        posZ[idx] = oldZ[idx] = 0.0;
+        for (let c = 0; c < S_COLS; c++) {
+          const u = c / (S_COLS - 1);
+          const idx = base + r * S_COLS + c;
+          const x = leftX + u * (rightX - leftX);
 
-        // Cylindrical 2.5D volume profile
-        const xLoc = u * 2.0 - 1.0;
-        baseZ[idx] = halfW * 0.92 * Math.sqrt(Math.max(0.03, 1.0 - 0.93 * xLoc * xLoc));
-        uvArr[idx * 2]     = u;
-        uvArr[idx * 2 + 1] = v;
+          sPosX[idx] = sOldX[idx] = sRestX[idx] = x;
+          sPosY[idx] = sOldY[idx] = sRestY[idx] = y;
+          sPosZ[idx] = sOldZ[idx] = 0.0;
+          sFlush[idx] = 0.0;
 
-        // Pin hip top & knee bottom; softest flesh along inner & outer curves
-        if (r === 0 || r === ROWS - 1) {
-          invMass[idx] = 0.0;
-          stiffHome[idx] = 0.2;
-        } else {
-          const edgeDist = Math.abs(xLoc); // 0 near femur axis, 1 at soft sides
-          const endFade  = Math.sin(v * Math.PI);
-          const isInner  = (thigh === 0 && u > 0.5) || (thigh === 1 && u < 0.5);
-          const plush    = isInner ? 1.0 : 0.88;
-          invMass[idx]   = (0.45 + 0.55 * Math.pow(edgeDist, 0.7)) * (0.35 + 0.65 * Math.pow(endFade, 0.5)) * plush;
-          stiffHome[idx] = 0.022 + 0.055 * (1.0 - edgeDist) + 0.03 * (1.0 - endFade);
+          // 2.5D rounded anatomical depth + subtle knee cap contour near bottom
+          const xLoc = u * 2.0 - 1.0;
+          const kneeCap = 0.032 * Math.exp(-Math.pow((v - 0.89) / 0.09, 2)) * Math.exp(-Math.pow(xLoc / 0.45, 2));
+          sBaseZ[idx] = halfW * 0.90 * Math.sqrt(Math.max(0.025, 1.0 - 0.94 * xLoc * xLoc)) + kneeCap;
+          sUV[idx * 2]     = u;
+          sUV[idx * 2 + 1] = v;
+
+          // Femur axis slightly toward outer center -> very plush inner/outer flesh!
+          if (r === 0 || r === S_ROWS - 1) {
+            sInvMass[idx]   = 0.0;
+            sStiffHome[idx] = 0.15;
+          } else {
+            const femurU   = thigh === 0 ? 0.44 : 0.56;
+            const boneDist = Math.min(1.0, Math.abs(u - femurU) / 0.56);
+            const endFade  = Math.sin(v * Math.PI);
+            const isInner  = (thigh === 0 && u > femurU) || (thigh === 1 && u < femurU);
+            const plush    = isInner ? 1.08 : 0.95;
+
+            sInvMass[idx]   = (0.24 + 0.76 * Math.pow(boneDist, 0.72)) * (0.28 + 0.72 * Math.pow(endFade, 0.42)) * plush;
+            sStiffHome[idx] = 0.0055 + 0.024 * (1.0 - boneDist) + 0.016 * (1.0 - endFade);
+          }
         }
       }
     }
-  }
-
-  // --- Build PBD spring constraints into WASM memory ---
-  let cCount = 0;
-  const lineEdges = [];
-  const addConstraint = (a, b, stiff, drawWire = false) => {
-    const dx = restX[b] - restX[a];
-    const dy = restY[b] - restY[a];
-    const len = Math.hypot(dx, dy);
-    const ptr = cCount * 16;
-    cDV.setInt32(ptr + 0, a, true);
-    cDV.setInt32(ptr + 4, b, true);
-    cDV.setFloat32(ptr + 8, len, true);
-    cDV.setFloat32(ptr + 12, stiff, true);
-    cCount++;
-    if (drawWire) lineEdges.push(a, b);
   };
 
+  // Build Skin Constraints
+  let sCCount = 0;
+  const addSkinC = (a, b, stiff, wire = false) => {
+    const len = Math.hypot(sRestX[b] - sRestX[a], sRestY[b] - sRestY[a]);
+    const p = sCCount * 16;
+    sCDV.setInt32(p + 0, a, true);
+    sCDV.setInt32(p + 4, b, true);
+    sCDV.setFloat32(p + 8, len, true);
+    sCDV.setFloat32(p + 12, stiff, true);
+    sCCount++;
+    if (wire) sLineEdges.push(a, b);
+  };
+
+  initSkin();
   for (let thigh = 0; thigh < 2; thigh++) {
-    const base = thigh * THIGH_N;
-    const at = (r, c) => base + r * COLS + c;
-    for (let r = 0; r < ROWS; r++) {
-      for (let c = 0; c < COLS; c++) {
+    const base = thigh * S_THIGH;
+    const at = (r, c) => base + r * S_COLS + c;
+    for (let r = 0; r < S_ROWS; r++) {
+      for (let c = 0; c < S_COLS; c++) {
         const i = at(r, c);
-        if (c + 1 < COLS) addConstraint(i, at(r, c + 1), 0.72, true);      // horizontal
-        if (r + 1 < ROWS) addConstraint(i, at(r + 1, c), 0.72, true);      // vertical
-        if (c + 1 < COLS && r + 1 < ROWS) {
-          addConstraint(i, at(r + 1, c + 1), 0.45, false);                 // shear 1
-          addConstraint(at(r, c + 1), at(r + 1, c), 0.45, false);          // shear 2
+        if (c + 1 < S_COLS) addSkinC(i, at(r, c + 1), 0.64, true);
+        if (r + 1 < S_ROWS) addSkinC(i, at(r + 1, c), 0.64, true);
+        if (c + 1 < S_COLS && r + 1 < S_ROWS) {
+          addSkinC(i, at(r + 1, c + 1), 0.36, false);
+          addSkinC(at(r, c + 1), at(r + 1, c), 0.36, false);
         }
-        if (c + 2 < COLS) addConstraint(i, at(r, c + 2), 0.30, false);     // bend X
-        if (r + 2 < ROWS) addConstraint(i, at(r + 2, c), 0.30, false);     // bend Y
+        if (c + 2 < S_COLS) addSkinC(i, at(r, c + 2), 0.22, false);
+        if (r + 2 < S_ROWS) addSkinC(i, at(r + 2, c), 0.22, false);
       }
-      // Cross-section volume tether (outer edge <-> inner edge)
-      addConstraint(at(r, 0), at(r, COLS - 1), 0.20, false);
+      addSkinC(at(r, 0), at(r, S_COLS - 1), 0.14, false);
     }
   }
 
-  // Write config block to WASM memory
-  cfgI32[0] = N;
-  cfgI32[1] = cCount;
-  cfgI32[2] = 6;       // PBD substeps
-  cfgF32[3] = 0.90;    // X/Y damping
-  cfgF32[4] = -0.0001; // subtle gravity
-  cfgF32[5] = 0.135;   // Z depth stiffness
-  cfgF32[6] = 0.875;   // Z depth jiggle damping
-  cfgF32[7] = 0.42;    // Poisson volume bulge gain
-  cfgI32[8] = COLS;
-  cfgI32[9] = ROWS;
+  // --- Stocking Mesh & Tearable Constraints ---
+  const cUV = new Float32Array(C_N * 2);
+  let cCCount = 0;
+  // Store constraint indices per quad for real-time torn hole omission
+  const quadChecks = []; // [i00, i10, i01, i11, cTopH, cBotH, cLeftV, cRightV]
+  const cWireMap   = []; // [a, b, constraintIndex]
 
-  document.getElementById('stat-mesh').textContent = `${N} verts · ${cCount} springs`;
+  const initStockings = () => {
+    const V_START = 0.27; // Thigh-high top welt band position
+    const V_END   = 1.00;
+    for (let thigh = 0; thigh < 2; thigh++) {
+      const base = thigh * C_THIGH;
+      for (let r = 0; r < C_ROWS; r++) {
+        const cv = r / (C_ROWS - 1);
+        const v  = V_START + cv * (V_END - V_START);
+        const y  = Y_TOP - v * (Y_TOP - Y_BOT);
+        const oX = outerAbsX(v);
+        const iX = innerAbsX(v);
+        const leftX  = thigh === 0 ? -oX : iX;
+        const rightX = thigh === 0 ? -iX : oX;
 
-  // --- WebGL2 Shaders (2.5D Procedural Skin + SSS + Pressure Flush + Normals/Wire) ---
-  const VS = `#version 300 es
+        for (let c = 0; c < C_COLS; c++) {
+          const u = c / (C_COLS - 1);
+          const idx = base + r * C_COLS + c;
+          const x = leftX + u * (rightX - leftX);
+
+          cPosX[idx] = cOldX[idx] = x;
+          cPosY[idx] = cOldY[idx] = cRestY[idx] = y;
+          cPosZ[idx] = cOldZ[idx] = 0.008;
+          cUParam[idx] = u;
+          cStretch[idx] = 0.0;
+          cBunch[idx]   = 0.0;
+          cTear[idx]    = 0.0;
+
+          // Bottom edge anchored near knee/calf; everything above slides & folds freely!
+          cInvMass[idx] = (r === C_ROWS - 1) ? 0.0 : 1.0;
+
+          cUV[idx * 2]     = u;
+          cUV[idx * 2 + 1] = cv;
+        }
+      }
+    }
+
+    // Build stocking constraints
+    cCCount = 0;
+    quadChecks.length = 0;
+    cWireMap.length = 0;
+
+    const addStockC = (a, b, stiff, maxR, flags, wire = false) => {
+      const len = Math.hypot(cPosX[b] - cPosX[a], cPosY[b] - cPosY[a]);
+      const p = cCCount * 24;
+      cCDV.setInt32(p + 0, a, true);
+      cCDV.setInt32(p + 4, b, true);
+      cCDV.setFloat32(p + 8, len, true);
+      cCDV.setFloat32(p + 12, stiff, true);
+      cCDV.setFloat32(p + 16, maxR, true);
+      cCDV.setInt32(p + 20, flags, true);
+      const id = cCCount++;
+      if (wire) cWireMap.push(a, b, id);
+      return id;
+    };
+
+    for (let thigh = 0; thigh < 2; thigh++) {
+      const base = thigh * C_THIGH;
+      const at = (r, c) => base + r * C_COLS + c;
+      const hMap = new Int32Array(C_ROWS * (C_COLS - 1));
+      const vMap = new Int32Array((C_ROWS - 1) * C_COLS);
+
+      for (let r = 0; r < C_ROWS; r++) {
+        const isCuff = r <= 1;
+        for (let c = 0; c < C_COLS; c++) {
+          const i = at(r, c);
+          if (c + 1 < C_COLS) {
+            // Horizontal weft: weaker in sheer nylon -> snaps first & starts vertical ladders!
+            const stiff = isCuff ? 0.88 : 0.68;
+            const maxR  = isCuff ? 2.15 : 1.56;
+            const fl    = 1 | 2 | (isCuff ? 4 : 0);
+            hMap[r * (C_COLS - 1) + c] = addStockC(i, at(r, c + 1), stiff, maxR, fl, true);
+          }
+          if (r + 1 < C_ROWS) {
+            // Vertical warp: stiff in tension (pulls up), soft in compression (folds down!)
+            const stiff = 0.78;
+            const maxR  = isCuff ? 2.25 : 1.88;
+            const fl    = 1 | 8 | (isCuff ? 4 : 0);
+            vMap[r * C_COLS + c] = addStockC(i, at(r + 1, c), stiff, maxR, fl, true);
+          }
+          if (c + 1 < C_COLS && r + 1 < C_ROWS) {
+            const maxR = isCuff ? 2.20 : 1.68;
+            addStockC(i, at(r + 1, c + 1), 0.24, maxR, 1, false);
+            addStockC(at(r, c + 1), at(r + 1, c), 0.24, maxR, 1, false);
+          }
+        }
+      }
+
+      for (let r = 0; r < C_ROWS - 1; r++) {
+        for (let c = 0; c < C_COLS - 1; c++) {
+          quadChecks.push(
+            at(r, c), at(r, c + 1), at(r + 1, c), at(r + 1, c + 1),
+            hMap[r * (C_COLS - 1) + c],
+            hMap[(r + 1) * (C_COLS - 1) + c],
+            vMap[r * C_COLS + c],
+            vMap[r * C_COLS + (c + 1)]
+          );
+        }
+      }
+    }
+    cfgI32[11] = cCCount;
+    cfgI32[17] = 0; // torn_count = 0
+  };
+
+  // Write config block
+  cfgI32[0]  = S_N;
+  cfgI32[1]  = sCCount;
+  cfgI32[2]  = 6;       // PBD substeps
+  cfgF32[3]  = 0.946;   // livelier soft-tissue damping
+  cfgF32[4]  = -0.00012;
+  cfgF32[5]  = 0.085;   // softer Z depth elasticity
+  cfgF32[6]  = 0.905;   // Z jiggle damping
+  cfgF32[7]  = 0.56;    // stronger Poisson volume bulge
+  cfgI32[8]  = S_COLS;
+  cfgI32[9]  = S_ROWS;
+  cfgI32[10] = C_N;
+  cfgI32[12] = C_COLS;
+  cfgI32[13] = C_ROWS;
+  cfgF32[14] = 0.84;    // stocking damping/friction
+  cfgF32[15] = 0.72;    // cuff skindentation tightness
+  cfgF32[16] = 1.00;    // tear multiplier
+  cfgF32[18] = Y_TOP;
+  cfgF32[19] = Y_BOT;
+
+  initStockings();
+
+  // --- WebGL2 Shaders ---
+  const SKIN_VS = `#version 300 es
   in vec3 aPos;
   in vec3 aNorm;
   in vec2 aUV;
   in float aDispZ;
+  in float aFlush;
   uniform vec2 uScale;
   out vec3 vPos;
   out vec3 vNorm;
   out vec2 vUV;
   out float vDispZ;
+  out float vFlush;
   void main() {
     vPos = aPos;
     vNorm = aNorm;
     vUV = aUV;
     vDispZ = aDispZ;
+    vFlush = aFlush;
     gl_Position = vec4(aPos.x * uScale.x, aPos.y * uScale.y, 0.0, 1.0);
   }`;
 
-  const FS = `#version 300 es
+  // Velvet-matte realistic skin shader (no plastic specular, warm inter-thigh bounce)
+  const SKIN_FS = `#version 300 es
   precision highp float;
   in vec3 vPos;
   in vec3 vNorm;
   in vec2 vUV;
   in float vDispZ;
+  in float vFlush;
   uniform int uMode;
   out vec4 outColor;
 
   float hash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
   }
+  float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+               mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+  }
 
   void main() {
     vec3 N = normalize(vNorm);
-    if (uMode == 1) {
-      outColor = vec4(N * 0.5 + 0.5, 1.0);
-      return;
-    }
-    if (uMode == 2) {
-      // Dark silhouette base under wireframe
-      outColor = vec4(0.08, 0.07, 0.10, 1.0);
-      return;
-    }
+    if (uMode == 1) { outColor = vec4(N * 0.5 + 0.5, 1.0); return; }
+    if (uMode == 2) { outColor = vec4(0.06, 0.055, 0.08, 1.0); return; }
 
-    vec3 V = vec3(0.0, 0.0, 1.0);
-    vec3 L1 = normalize(vec3(-0.42, 0.55, 0.72));
-    vec3 L2 = normalize(vec3(0.70, -0.18, 0.42));
+    vec3 V  = vec3(0.0, 0.0, 1.0);
+    vec3 L1 = normalize(vec3(-0.38, 0.52, 0.76));
+    vec3 L2 = normalize(vec3(0.68, -0.22, 0.45));
 
     float NdotL = dot(N, L1);
-    float wrapDiff = clamp((NdotL + 0.36) / 1.36, 0.0, 1.0);
-    float fillDiff = max(dot(N, L2), 0.0) * 0.24;
+    float wrapDiff = clamp((NdotL + 0.44) / 1.44, 0.0, 1.0);
+    float fillDiff = max(dot(N, L2), 0.0) * 0.22;
 
-    // Subsurface scattering warm terminator band
-    float sss = exp(-pow((NdotL - 0.04) * 3.1, 2.0)) * 0.22;
+    // Warm subsurface scattering along terminator
+    float sss = exp(-pow((NdotL - 0.02) * 2.8, 2.0)) * 0.20;
 
-    // Dual-lobe satin skin specular
+    // Matte-velvet skin micro-sheen (soft & wide, never oily plastic!)
     vec3 H1 = normalize(L1 + V);
-    float specBroad = pow(max(dot(N, H1), 0.0), 14.0) * 0.16;
-    float specTight = pow(max(dot(N, H1), 0.0), 64.0) * 0.13;
+    float specVelvet = pow(max(dot(N, H1), 0.0), 10.0) * 0.085;
+    float specFine   = pow(max(dot(N, H1), 0.0), 36.0) * 0.038;
+    float fresnel    = pow(1.0 - max(dot(N, V), 0.0), 2.8);
 
-    // Fresnel rim light for 2.5D studio silhouette separation
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    // Subtle procedural skin pore & warmth variation
+    float micro = (noise(vUV * vec2(140.0, 260.0)) - 0.5) * 0.022;
+    float macro = (noise(vUV * vec2(12.0, 18.0)) - 0.5) * 0.025;
 
-    // Base warm fair skin tone + subtle pressure blush when indented
-    vec3 skinBase  = vec3(0.95, 0.77, 0.69);
-    vec3 skinDeep  = vec3(0.60, 0.36, 0.32);
-    vec3 sssTint   = vec3(0.98, 0.44, 0.38);
-    vec3 flushTint = vec3(0.95, 0.50, 0.48);
+    vec3 skinBase  = vec3(0.93, 0.76, 0.68) + vec3(macro, macro * 0.6, macro * 0.4);
+    vec3 skinDeep  = vec3(0.54, 0.34, 0.31);
+    vec3 sssTint   = vec3(0.94, 0.46, 0.40);
+    vec3 warmFlush = vec3(0.92, 0.56, 0.52);
 
-    float indent = clamp(-vDispZ * 1.6, 0.0, 1.0);
-    vec3 albedo = mix(skinBase, flushTint, indent * 0.26);
+    // Subtle natural blush from pressure (toned down, realistic)
+    vec3 albedo = mix(skinBase, warmFlush, clamp(vFlush * 0.22, 0.0, 0.20));
 
-    // Ambient occlusion: inner thigh cleft + finger dimple shadow + top/bottom vignette
-    float midlineAO = mix(0.68, 1.0, smoothstep(0.015, 0.18, abs(vPos.x)));
-    float dimpleAO  = clamp(1.0 + vDispZ * 0.48, 0.64, 1.06);
-    float cropFade  = smoothstep(0.0, 0.07, vUV.y) * smoothstep(1.0, 0.92, vUV.y);
-    float ao = midlineAO * dimpleAO;
+    // Inner thigh cleft occlusion + warm bounced light between legs
+    float gapDist   = abs(vPos.x);
+    float midlineAO = mix(0.56, 1.0, smoothstep(0.008, 0.18, gapDist));
+    float bounce    = exp(-gapDist * 14.0) * smoothstep(0.9, 0.1, vUV.y) * 0.14;
 
-    vec3 col = mix(skinDeep, albedo, wrapDiff * 0.82 + 0.18) * ao;
+    // Skindentation & finger dimple shadow + skirt top cast shadow
+    float dimpleAO = clamp(1.0 + vDispZ * 0.52, 0.60, 1.05);
+    float skirtAO  = mix(0.42, 1.0, smoothstep(0.07, 0.19, vUV.y));
+    float botFade  = smoothstep(1.0, 0.90, vUV.y);
+    float ao = midlineAO * dimpleAO * skirtAO;
+
+    vec3 col = mix(skinDeep, albedo, wrapDiff * 0.80 + 0.20) * ao;
     col += albedo * fillDiff * ao;
-    col += sssTint * sss * ao;
-    col += vec3(1.0, 0.94, 0.91) * (specBroad + specTight) * ao;
-    col += vec3(0.98, 0.80, 0.78) * fresnel * 0.22 * midlineAO;
+    col += sssTint * (sss + bounce) * midlineAO * skirtAO;
+    col += vec3(1.0, 0.93, 0.89) * (specVelvet + specFine) * ao;
+    col += vec3(0.95, 0.78, 0.74) * fresnel * 0.16 * midlineAO * skirtAO;
+    col += micro;
 
-    // Subtle procedural skin micro-grain
-    float grain = (hash(vUV * 420.0) - 0.5) * 0.014;
-    col += grain;
-
-    // Soft studio fade at top/bottom edges
-    col = mix(vec3(0.051, 0.043, 0.059), col, 0.22 + 0.78 * cropFade);
+    col = mix(vec3(0.043, 0.035, 0.055), col, 0.15 + 0.85 * botFade);
     outColor = vec4(col, 1.0);
+  }`;
+
+  // Semi-transparent black nylon stocking shader (20-35 denier Fresnel + Stretch + Bunch Folds + Ladder Runs)
+  const STOCK_VS = `#version 300 es
+  in vec3 aPos;
+  in vec3 aNorm;
+  in vec2 aUV;
+  in vec3 aCloth; // x = stretch, y = bunch, z = tear
+  uniform vec2 uScale;
+  out vec3 vPos;
+  out vec3 vNorm;
+  out vec2 vUV;
+  out vec3 vCloth;
+  void main() {
+    vPos   = aPos;
+    vNorm  = aNorm;
+    vUV    = aUV;
+    vCloth = aCloth;
+    gl_Position = vec4(aPos.x * uScale.x, aPos.y * uScale.y, 0.0, 1.0);
+  }`;
+
+  const STOCK_FS = `#version 300 es
+  precision highp float;
+  in vec3 vPos;
+  in vec3 vNorm;
+  in vec2 vUV;
+  in vec3 vCloth;
+  uniform int uMode;
+  out vec4 outColor;
+
+  void main() {
+    if (uMode == 2) discard; // Wireframe mode draws stock lines separately
+    vec3 N = normalize(vNorm);
+    if (uMode == 1) {
+      outColor = vec4(N * 0.5 + 0.5, 0.55);
+      return;
+    }
+
+    float stretch = vCloth.x;
+    float bunch   = vCloth.y;
+    float tear    = vCloth.z;
+
+    vec3 V  = vec3(0.0, 0.0, 1.0);
+    vec3 L1 = normalize(vec3(-0.38, 0.52, 0.76));
+    vec3 H1 = normalize(L1 + V);
+
+    // Accordion wrinkle fold ripple when pulled down & bunched
+    float foldPhase = vUV.y * 150.0 + sin(vUV.x * 16.0) * 1.4;
+    float foldWave  = sin(foldPhase) * clamp(bunch * 1.65, 0.0, 1.0);
+    N = normalize(N + vec3(0.0, foldWave * 0.42, 0.0));
+
+    float NdotV = max(dot(N, V), 0.0);
+    float fresnel = pow(1.0 - NdotV, 1.72);
+
+    // Top elastic cuff / welt band (vUV.y < 0.095)
+    float isCuff   = 1.0 - smoothstep(0.082, 0.102, vUV.y);
+    float seamLine = exp(-pow((vUV.y - 0.092) / 0.006, 2.0));
+    float topTrim  = 1.0 - smoothstep(0.012, 0.028, vUV.y);
+
+    // Fine nylon micro-weave pattern
+    float weaveU = sin(vUV.x * 260.0);
+    float weaveV = sin(vUV.y * 380.0);
+    float weave  = (weaveU * weaveV) * 0.5 + 0.5;
+
+    // Sheer denier opacity: sheer in center, dense black at grazing thigh edges
+    float sheerAlpha = mix(0.38, 0.93, fresnel);
+    // Stretching thins the nylon so more skin shines through
+    sheerAlpha -= clamp(stretch * 0.25, 0.0, 0.22);
+    // Bunching stacks layers -> denser & darker
+    sheerAlpha = mix(sheerAlpha, 0.96, clamp(bunch * 0.85, 0.0, 0.88));
+    // Cuff is thick matte-satin black elastic
+    float alpha = mix(sheerAlpha, 0.94, isCuff);
+    alpha += seamLine * 0.12;
+
+    // Lace/scalloped subtle rib on the very top edge
+    float rib = 0.5 + 0.5 * sin(vUV.x * 95.0);
+    alpha *= mix(1.0, 0.78 + 0.22 * rib, topTrim);
+
+    // Vertical ladder run ("strelka") frayed texture near ripped areas
+    float ladderMask = clamp((tear - 0.12) * 1.35, 0.0, 1.0);
+    float ladderRungs = 0.5 + 0.5 * sin(vUV.y * 310.0);
+    alpha = mix(alpha, alpha * (0.28 + 0.48 * ladderRungs), ladderMask * 0.82);
+
+    // Nylon color & silky cool-sheen specular
+    vec3 nylonDark  = vec3(0.035, 0.030, 0.044);
+    vec3 nylonSheen = vec3(0.24, 0.21, 0.27);
+    float specNylon = pow(max(dot(N, H1), 0.0), 16.0) * (0.34 + 0.18 * (1.0 - isCuff));
+    float specFold  = max(foldWave, 0.0) * 0.14;
+    float cuffRim   = isCuff * pow(1.0 - NdotV, 2.2) * 0.15;
+
+    vec3 col = nylonDark;
+    col += nylonSheen * (specNylon + specFold + cuffRim);
+    col += vec3(0.05, 0.045, 0.06) * weave * (1.0 - isCuff);
+    col += vec3(0.20, 0.18, 0.22) * ladderMask * ladderRungs * 0.35;
+    col *= (0.86 + 0.14 * smoothstep(0.0, 0.12, abs(vPos.x))); // subtle cleft darkening
+
+    // Soft studio fade at bottom edge
+    float botFade = smoothstep(1.0, 0.88, vUV.y);
+    alpha *= (0.25 + 0.75 * botFade);
+
+    outColor = vec4(col, clamp(alpha, 0.0, 0.98));
+  }`;
+
+  // Dark pleated skirt hem framing top hip silhouette (grounds anatomy)
+  const HEM_VS = `#version 300 es
+  in vec2 aPos;
+  in vec2 aUV;
+  uniform vec2 uScale;
+  out vec2 vUV;
+  void main() {
+    vUV = aUV;
+    gl_Position = vec4(aPos.x * uScale.x, aPos.y * uScale.y, 0.0, 1.0);
+  }`;
+  const HEM_FS = `#version 300 es
+  precision highp float;
+  in vec2 vUV;
+  uniform int uMode;
+  out vec4 outColor;
+  void main() {
+    if (uMode == 2) discard;
+    float curve = 0.06 * cos((vUV.x - 0.5) * 3.14159);
+    float edge = 1.0 - smoothstep(0.70 + curve, 0.84 + curve, vUV.y);
+    float shadow = (1.0 - smoothstep(0.70 + curve, 1.0, vUV.y)) * 0.55;
+    float pleats = 0.5 + 0.5 * sin(vUV.x * 28.0);
+    vec3 fabric = mix(vec3(0.055, 0.048, 0.072), vec3(0.11, 0.095, 0.14), pleats * 0.55);
+    if (uMode == 1) fabric = vec3(0.25, 0.22, 0.32);
+    vec3 col = mix(vec3(0.02, 0.015, 0.025), fabric, edge);
+    float a = max(edge, shadow);
+    outColor = vec4(col, a);
   }`;
 
   const WIRE_VS = `#version 300 es
@@ -310,8 +618,9 @@
   }`;
   const WIRE_FS = `#version 300 es
   precision highp float;
+  uniform vec4 uColor;
   out vec4 outColor;
-  void main() { outColor = vec4(0.35, 0.98, 0.72, 0.85); }`;
+  void main() { outColor = uColor; }`;
 
   const compile = (type, src) => {
     const s = gl.createShader(type);
@@ -329,46 +638,55 @@
     return p;
   };
 
-  const prog = makeProg(VS, FS);
-  const wireProg = makeProg(WIRE_VS, WIRE_FS);
+  const skinProg  = makeProg(SKIN_VS, SKIN_FS);
+  const stockProg = makeProg(STOCK_VS, STOCK_FS);
+  const hemProg   = makeProg(HEM_VS, HEM_FS);
+  const wireProg  = makeProg(WIRE_VS, WIRE_FS);
 
-  // Triangle indices for 2 thighs
-  const triIdx = [];
+  // Skin static indices
+  const sTriIdx = [];
   for (let thigh = 0; thigh < 2; thigh++) {
-    const base = thigh * THIGH_N;
-    for (let r = 0; r < ROWS - 1; r++) {
-      for (let c = 0; c < COLS - 1; c++) {
-        const i00 = base + r * COLS + c;
-        const i10 = i00 + 1;
-        const i01 = i00 + COLS;
-        const i11 = i01 + 1;
-        triIdx.push(i00, i01, i10, i10, i01, i11);
+    const base = thigh * S_THIGH;
+    for (let r = 0; r < S_ROWS - 1; r++) {
+      for (let c = 0; c < S_COLS - 1; c++) {
+        const i00 = base + r * S_COLS + c;
+        sTriIdx.push(i00, i00 + S_COLS, i00 + 1, i00 + 1, i00 + S_COLS, i00 + S_COLS + 1);
       }
     }
   }
 
-  const STRIDE = 9; // x, y, z, nx, ny, nz, u, v, dispZ
-  const vData = new Float32Array(N * STRIDE);
+  const S_STRIDE = 10; // x,y,z, nx,ny,nz, u,v, dispZ, flush
+  const sVData = new Float32Array(S_N * S_STRIDE);
+  const sVbo = gl.createBuffer();
+  const sIbo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(sTriIdx), gl.STATIC_DRAW);
 
-  const vbo = gl.createBuffer();
-  const ibo = gl.createBuffer();
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(triIdx), gl.STATIC_DRAW);
+  const sWireIbo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sWireIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(sLineEdges), gl.STATIC_DRAW);
 
-  const wireIbo = gl.createBuffer();
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(lineEdges), gl.STATIC_DRAW);
+  // Stocking dynamic buffers (omits torn quads!)
+  const C_STRIDE = 11; // x,y,z, nx,ny,nz, u,v, stretch, bunch, tear
+  const cVData = new Float32Array(C_N * C_STRIDE);
+  const cTriIdxArr  = new Uint16Array((C_ROWS - 1) * (C_COLS - 1) * 2 * 6);
+  const cWireIdxArr = new Uint16Array(cWireMap.length);
+  const cVbo = gl.createBuffer();
+  const cIbo = gl.createBuffer();
+  const cWireIbo = gl.createBuffer();
 
-  const locPos   = gl.getAttribLocation(prog, 'aPos');
-  const locNorm  = gl.getAttribLocation(prog, 'aNorm');
-  const locUV    = gl.getAttribLocation(prog, 'aUV');
-  const locDispZ = gl.getAttribLocation(prog, 'aDispZ');
-  const uScale   = gl.getUniformLocation(prog, 'uScale');
-  const uMode    = gl.getUniformLocation(prog, 'uMode');
-  const uWireScale = gl.getUniformLocation(wireProg, 'uScale');
-  const locWirePos = gl.getAttribLocation(wireProg, 'aPos');
+  // Top skirt hem quad
+  const hemVerts = new Float32Array([
+    -1.05, 1.06, 0, 0,
+     1.05, 1.06, 1, 0,
+    -1.05, 0.62, 0, 1,
+     1.05, 0.62, 1, 1,
+  ]);
+  const hemVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, hemVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, hemVerts, gl.STATIC_DRAW);
 
-  // --- Viewport & aspect-correct world mapping ---
+  // --- Viewport & aspect mapping ---
   let scaleX = 1, scaleY = 1;
   const resize = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -377,23 +695,59 @@
     gl.viewport(0, 0, canvas.width, canvas.height);
     const aspect = canvas.width / canvas.height;
     if (aspect < 0.85) {
-      scaleX = 1.15;
-      scaleY = 1.15 * aspect;
+      scaleX = 1.12;
+      scaleY = 1.12 * aspect;
     } else {
-      scaleY = 0.98;
-      scaleX = 0.98 / aspect;
+      scaleY = 0.96;
+      scaleX = 0.96 / aspect;
     }
   };
   window.addEventListener('resize', resize);
   resize();
 
-  const screenToWorld = (clientX, clientY) => {
-    const ndcX = (clientX / window.innerWidth) * 2 - 1;
-    const ndcY = 1 - (clientY / window.innerHeight) * 2;
-    return [ndcX / scaleX, ndcY / scaleY];
+  const screenToWorld = (cx, cy) => {
+    const nx = (cx / window.innerWidth) * 2 - 1;
+    const ny = 1 - (cy / window.innerHeight) * 2;
+    return [nx / scaleX, ny / scaleY];
   };
 
-  // --- Multi-touch / Mouse Input -> WASM Touch Buffer ---
+  // --- Interaction Mode & Multi-Touch ---
+  let touchMode = 0; // 0 = Press/Squish, 1 = Pinch Stocking
+  const btnPress = document.getElementById('btn-press');
+  const btnPinch = document.getElementById('btn-pinch');
+  const hint = document.getElementById('hint');
+  const setMode = (m) => {
+    touchMode = m;
+    btnPress.classList.toggle('active', m === 0);
+    btnPinch.classList.toggle('active', m === 1);
+    hint.textContent = m === 0
+      ? 'Режим НАЖАТЬ: дави, сжимай 2 пальцами, мни мягкие ткани'
+      : 'Режим ЩИПОК: тяни чулок вниз в гармошку, вверх или рви вбок / 2 пальцами';
+  };
+  btnPress.addEventListener('click', () => setMode(0));
+  btnPinch.addEventListener('click', () => setMode(1));
+  document.getElementById('btn-reset').addEventListener('click', () => {
+    initSkin();
+    initStockings();
+  });
+
+  let viewMode = 0;
+  const vBtns = [
+    document.getElementById('btn-full'),
+    document.getElementById('btn-norm'),
+    document.getElementById('btn-wire'),
+  ];
+  vBtns.forEach((b, i) => b.addEventListener('click', () => {
+    viewMode = i;
+    vBtns.forEach((x, j) => x.classList.toggle('active', j === i));
+  }));
+
+  let slapSide = -1;
+  document.getElementById('btn-slap').addEventListener('click', () => {
+    slapSide = -slapSide;
+    wasm.slap_impulse(slapSide * 0.36, 0.14, slapSide * 1.45);
+  });
+
   const pointers = new Map();
   canvas.addEventListener('pointerdown', (e) => {
     canvas.setPointerCapture(e.pointerId);
@@ -413,92 +767,175 @@
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
 
-  // --- UI Controls ---
-  let viewMode = 0; // 0 = 2.5D, 1 = NORMALS, 2 = WIRE
-  const btns = [
-    document.getElementById('btn-full'),
-    document.getElementById('btn-norm'),
-    document.getElementById('btn-wire'),
-  ];
-  btns.forEach((b, i) => b.addEventListener('click', () => {
-    viewMode = i;
-    btns.forEach((x, j) => x.classList.toggle('active', j === i));
-  }));
-  let slapSide = -1;
-  document.getElementById('btn-slap').addEventListener('click', () => {
-    slapSide = -slapSide;
-    wasm.slap_impulse(slapSide * 0.34, 0.08, slapSide * 1.15);
-  });
+  // --- Update 2.5D vertex buffers & normals ---
+  const sZTot = new Float32Array(S_N);
+  const cZTot = new Float32Array(C_N);
 
-  // --- Build smooth 2.5D normals from deformed grid + Z-depth ---
-  const zTotal = new Float32Array(N);
-  const updateVertexBuffer = () => {
-    for (let i = 0; i < N; i++) zTotal[i] = baseZ[i] + posZ[i] * 0.36;
+  const sampleSkinZ = (thigh, col, y) => {
+    const rf = Math.max(0, Math.min(S_ROWS - 1.001, ((Y_TOP - y) / (Y_TOP - Y_BOT)) * (S_ROWS - 1)));
+    const sr = rf | 0;
+    const ft = rf - sr;
+    const base = thigh * S_THIGH;
+    const i0 = base + sr * S_COLS + col;
+    const i1 = i0 + S_COLS;
+    return sZTot[i0] + (sZTot[i1] - sZTot[i0]) * ft;
+  };
+
+  let cTriCount = 0;
+  let cWireCount = 0;
+
+  const updateBuffers = () => {
+    // 1. Skin vertices & smooth 2.5D normals
+    for (let i = 0; i < S_N; i++) sZTot[i] = sBaseZ[i] + sPosZ[i] * 0.38;
 
     for (let thigh = 0; thigh < 2; thigh++) {
-      const base = thigh * THIGH_N;
-      for (let r = 0; r < ROWS; r++) {
-        const rPrev = r > 0 ? r - 1 : r;
-        const rNext = r < ROWS - 1 ? r + 1 : r;
-        for (let c = 0; c < COLS; c++) {
-          const cPrev = c > 0 ? c - 1 : c;
-          const cNext = c < COLS - 1 ? c + 1 : c;
-          const i  = base + r * COLS + c;
-          const iL = base + r * COLS + cPrev;
-          const iR = base + r * COLS + cNext;
-          const iU = base + rPrev * COLS + c;
-          const iD = base + rNext * COLS + c;
+      const base = thigh * S_THIGH;
+      for (let r = 0; r < S_ROWS; r++) {
+        const rP = r > 0 ? r - 1 : r, rN = r < S_ROWS - 1 ? r + 1 : r;
+        for (let c = 0; c < S_COLS; c++) {
+          const cP = c > 0 ? c - 1 : c, cN = c < S_COLS - 1 ? c + 1 : c;
+          const i  = base + r * S_COLS + c;
+          const iL = base + r * S_COLS + cP, iR = base + r * S_COLS + cN;
+          const iU = base + rP * S_COLS + c, iD = base + rN * S_COLS + c;
 
-          // Tangents Tu (left->right) and Tv (top->bottom)
-          const tux = posX[iR] - posX[iL];
-          const tuy = posY[iR] - posY[iL];
-          const tuz = zTotal[iR] - zTotal[iL];
-          const tvx = posX[iD] - posX[iU];
-          const tvy = posY[iD] - posY[iU];
-          const tvz = zTotal[iD] - zTotal[iU];
+          const tux = sPosX[iR] - sPosX[iL], tuy = sPosY[iR] - sPosY[iL], tuz = sZTot[iR] - sZTot[iL];
+          const tvx = sPosX[iD] - sPosX[iU], tvy = sPosY[iD] - sPosY[iU], tvz = sZTot[iD] - sZTot[iU];
 
-          // Normal = normalize(Tv x Tu) -> points toward +Z camera
           let nx = tvy * tuz - tvz * tuy;
           let ny = tvz * tux - tvx * tuz;
           let nz = tvx * tuy - tvy * tux;
           const len = Math.hypot(nx, ny, nz) || 1.0;
 
-          const o = i * STRIDE;
-          vData[o + 0] = posX[i];
-          vData[o + 1] = posY[i];
-          vData[o + 2] = zTotal[i];
-          vData[o + 3] = nx / len;
-          vData[o + 4] = ny / len;
-          vData[o + 5] = nz / len;
-          vData[o + 6] = uvArr[i * 2];
-          vData[o + 7] = uvArr[i * 2 + 1];
-          vData[o + 8] = posZ[i];
+          const o = i * S_STRIDE;
+          sVData[o + 0] = sPosX[i];
+          sVData[o + 1] = sPosY[i];
+          sVData[o + 2] = sZTot[i];
+          sVData[o + 3] = nx / len;
+          sVData[o + 4] = ny / len;
+          sVData[o + 5] = nz / len;
+          sVData[o + 6] = sUV[i * 2];
+          sVData[o + 7] = sUV[i * 2 + 1];
+          sVData[o + 8] = sPosZ[i];
+          sVData[o + 9] = sFlush[i];
+        }
+      }
+    }
+
+    // 2. Stocking vertices (surface Z = underlying skin Z + cloth lift/pleats)
+    for (let thigh = 0; thigh < 2; thigh++) {
+      const base = thigh * C_THIGH;
+      for (let r = 0; r < C_ROWS; r++) {
+        for (let c = 0; c < C_COLS; c++) {
+          const i = base + r * C_COLS + c;
+          cZTot[i] = sampleSkinZ(thigh, c, cPosY[i]) + cPosZ[i] * 0.42;
+        }
+      }
+      for (let r = 0; r < C_ROWS; r++) {
+        const rP = r > 0 ? r - 1 : r, rN = r < C_ROWS - 1 ? r + 1 : r;
+        for (let c = 0; c < C_COLS; c++) {
+          const cP = c > 0 ? c - 1 : c, cN = c < C_COLS - 1 ? c + 1 : c;
+          const i  = base + r * C_COLS + c;
+          const iL = base + r * C_COLS + cP, iR = base + r * C_COLS + cN;
+          const iU = base + rP * C_COLS + c, iD = base + rN * C_COLS + c;
+
+          const tux = cPosX[iR] - cPosX[iL], tuy = cPosY[iR] - cPosY[iL], tuz = cZTot[iR] - cZTot[iL];
+          const tvx = cPosX[iD] - cPosX[iU], tvy = cPosY[iD] - cPosY[iU], tvz = cZTot[iD] - cZTot[iU];
+
+          let nx = tvy * tuz - tvz * tuy;
+          let ny = tvz * tux - tvx * tuz;
+          let nz = tvx * tuy - tvy * tux;
+          const len = Math.hypot(nx, ny, nz) || 1.0;
+
+          const o = i * C_STRIDE;
+          cVData[o + 0] = cPosX[i];
+          cVData[o + 1] = cPosY[i];
+          cVData[o + 2] = cZTot[i];
+          cVData[o + 3] = nx / len;
+          cVData[o + 4] = ny / len;
+          cVData[o + 5] = nz / len;
+          cVData[o + 6] = cUV[i * 2];
+          cVData[o + 7] = cUV[i * 2 + 1];
+          cVData[o + 8] = cStretch[i];
+          cVData[o + 9] = cBunch[i];
+          cVData[o + 10] = cTear[i];
+        }
+      }
+    }
+
+    // 3. Rebuild intact stocking triangles (torn quads drop out cleanly revealing bare skin!)
+    cTriCount = 0;
+    for (let q = 0; q < quadChecks.length; q += 8) {
+      const fTop = cCDV.getInt32(quadChecks[q + 4] * 24 + 20, true);
+      const fBot = cCDV.getInt32(quadChecks[q + 5] * 24 + 20, true);
+      const fLft = cCDV.getInt32(quadChecks[q + 6] * 24 + 20, true);
+      const fRgt = cCDV.getInt32(quadChecks[q + 7] * 24 + 20, true);
+      if ((fTop & 1) && (fBot & 1) && (fLft & 1) && (fRgt & 1)) {
+        const i00 = quadChecks[q], i10 = quadChecks[q + 1], i01 = quadChecks[q + 2], i11 = quadChecks[q + 3];
+        cTriIdxArr[cTriCount++] = i00;
+        cTriIdxArr[cTriCount++] = i01;
+        cTriIdxArr[cTriCount++] = i10;
+        cTriIdxArr[cTriCount++] = i10;
+        cTriIdxArr[cTriCount++] = i01;
+        cTriIdxArr[cTriCount++] = i11;
+      }
+    }
+
+    if (viewMode === 2) {
+      cWireCount = 0;
+      for (let w = 0; w < cWireMap.length; w += 3) {
+        if (cCDV.getInt32(cWireMap[w + 2] * 24 + 20, true) & 1) {
+          cWireIdxArr[cWireCount++] = cWireMap[w];
+          cWireIdxArr[cWireCount++] = cWireMap[w + 1];
         }
       }
     }
   };
 
-  // --- Main loop ---
+  // --- Attribute / Uniform Locations ---
+  const locSPos   = gl.getAttribLocation(skinProg, 'aPos');
+  const locSNorm  = gl.getAttribLocation(skinProg, 'aNorm');
+  const locSUV    = gl.getAttribLocation(skinProg, 'aUV');
+  const locSDisp  = gl.getAttribLocation(skinProg, 'aDispZ');
+  const locSFlush = gl.getAttribLocation(skinProg, 'aFlush');
+  const uSScale   = gl.getUniformLocation(skinProg, 'uScale');
+  const uSMode    = gl.getUniformLocation(skinProg, 'uMode');
+
+  const locCPos   = gl.getAttribLocation(stockProg, 'aPos');
+  const locCNorm  = gl.getAttribLocation(stockProg, 'aNorm');
+  const locCUV    = gl.getAttribLocation(stockProg, 'aUV');
+  const locCCloth = gl.getAttribLocation(stockProg, 'aCloth');
+  const uCScale   = gl.getUniformLocation(stockProg, 'uScale');
+  const uCMode    = gl.getUniformLocation(stockProg, 'uMode');
+
+  const locHPos   = gl.getAttribLocation(hemProg, 'aPos');
+  const locHUV    = gl.getAttribLocation(hemProg, 'aUV');
+  const uHScale   = gl.getUniformLocation(hemProg, 'uScale');
+  const uHMode    = gl.getUniformLocation(hemProg, 'uMode');
+
+  const locWPos   = gl.getAttribLocation(wireProg, 'aPos');
+  const uWScale   = gl.getUniformLocation(wireProg, 'uScale');
+  const uWColor   = gl.getUniformLocation(wireProg, 'uColor');
+
+  // --- Main Render Loop ---
   const statPerf = document.getElementById('stat-perf');
+  const statMesh = document.getElementById('stat-mesh');
   let stepAccum = 0, frames = 0, lastFpsTime = performance.now();
 
   const frame = (now) => {
-    // Upload up to 4 simultaneous touches into WASM memory
     touches.fill(0);
     let slot = 0;
     for (const p of pointers.values()) {
       if (slot >= 4) break;
       const b = slot * 8;
-      touches[b + 0] = 1.0;  // active
+      touches[b + 0] = 1.0;
       touches[b + 1] = p.x;
       touches[b + 2] = p.y;
       touches[b + 3] = p.dx;
       touches[b + 4] = p.dy;
-      touches[b + 5] = 0.25; // finger radius
-      touches[b + 6] = 0.0;
-      touches[b + 7] = 1.0;  // strength
-      p.dx = 0;
-      p.dy = 0;
+      touches[b + 5] = touchMode === 0 ? 0.28 : 0.25;
+      touches[b + 6] = touchMode;
+      touches[b + 7] = 1.0;
+      p.dx = 0; p.dy = 0;
       slot++;
     }
 
@@ -507,47 +944,91 @@
     stepAccum += performance.now() - t0;
     frames++;
 
-    if (now - lastFpsTime >= 350) {
+    if (now - lastFpsTime >= 300) {
       const avgMs = stepAccum / frames;
       const fps = Math.round((frames * 1000) / (now - lastFpsTime));
       statPerf.innerHTML = `step: <span class="ok">${avgMs.toFixed(3)} ms</span> · ${fps} fps`;
+      statMesh.innerHTML = `${S_N + C_N} verts · torn: <span class="warn">${cfgI32[17]}</span>`;
       stepAccum = 0; frames = 0; lastFpsTime = now;
     }
 
-    updateVertexBuffer();
+    updateBuffers();
 
-    gl.clearColor(0.051, 0.043, 0.059, 1.0);
+    gl.clearColor(0.043, 0.035, 0.055, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, vData, gl.DYNAMIC_DRAW);
+    // 1. Draw Skin
+    gl.disable(gl.BLEND);
+    gl.useProgram(skinProg);
+    gl.uniform2f(uSScale, scaleX, scaleY);
+    gl.uniform1i(uSMode, viewMode);
 
-    // Draw 2.5D surface
-    gl.useProgram(prog);
-    gl.uniform2f(uScale, scaleX, scaleY);
-    gl.uniform1i(uMode, viewMode);
+    gl.bindBuffer(gl.ARRAY_BUFFER, sVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, sVData, gl.DYNAMIC_DRAW);
+    const SB = S_STRIDE * 4;
+    gl.enableVertexAttribArray(locSPos);   gl.vertexAttribPointer(locSPos, 3, gl.FLOAT, false, SB, 0);
+    gl.enableVertexAttribArray(locSNorm);  gl.vertexAttribPointer(locSNorm, 3, gl.FLOAT, false, SB, 12);
+    gl.enableVertexAttribArray(locSUV);    gl.vertexAttribPointer(locSUV, 2, gl.FLOAT, false, SB, 24);
+    gl.enableVertexAttribArray(locSDisp);  gl.vertexAttribPointer(locSDisp, 1, gl.FLOAT, false, SB, 32);
+    gl.enableVertexAttribArray(locSFlush); gl.vertexAttribPointer(locSFlush, 1, gl.FLOAT, false, SB, 36);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sIbo);
+    gl.drawElements(gl.TRIANGLES, sTriIdx.length, gl.UNSIGNED_SHORT, 0);
 
-    const B = STRIDE * 4;
-    gl.enableVertexAttribArray(locPos);
-    gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, B, 0);
-    gl.enableVertexAttribArray(locNorm);
-    gl.vertexAttribPointer(locNorm, 3, gl.FLOAT, false, B, 12);
-    gl.enableVertexAttribArray(locUV);
-    gl.vertexAttribPointer(locUV, 2, gl.FLOAT, false, B, 24);
-    gl.enableVertexAttribArray(locDispZ);
-    gl.vertexAttribPointer(locDispZ, 1, gl.FLOAT, false, B, 32);
+    // 2. Draw Semi-Transparent Black Nylon Stockings
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-    gl.drawElements(gl.TRIANGLES, triIdx.length, gl.UNSIGNED_SHORT, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, cVData, gl.DYNAMIC_DRAW);
 
-    // Draw wireframe overlay in WIRE mode
+    if (viewMode !== 2 && cTriCount > 0) {
+      gl.useProgram(stockProg);
+      gl.uniform2f(uCScale, scaleX, scaleY);
+      gl.uniform1i(uCMode, viewMode);
+      const CB = C_STRIDE * 4;
+      gl.enableVertexAttribArray(locCPos);   gl.vertexAttribPointer(locCPos, 3, gl.FLOAT, false, CB, 0);
+      gl.enableVertexAttribArray(locCNorm);  gl.vertexAttribPointer(locCNorm, 3, gl.FLOAT, false, CB, 12);
+      gl.enableVertexAttribArray(locCUV);    gl.vertexAttribPointer(locCUV, 2, gl.FLOAT, false, CB, 24);
+      gl.enableVertexAttribArray(locCCloth); gl.vertexAttribPointer(locCCloth, 3, gl.FLOAT, false, CB, 32);
+
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cIbo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, cTriIdxArr.subarray(0, cTriCount), gl.DYNAMIC_DRAW);
+      gl.drawElements(gl.TRIANGLES, cTriCount, gl.UNSIGNED_SHORT, 0);
+    }
+
+    // 3. Draw Top Skirt / Hip Hem Framing
+    if (viewMode !== 2) {
+      gl.useProgram(hemProg);
+      gl.uniform2f(uHScale, scaleX, scaleY);
+      gl.uniform1i(uHMode, viewMode);
+      gl.bindBuffer(gl.ARRAY_BUFFER, hemVbo);
+      gl.enableVertexAttribArray(locHPos); gl.vertexAttribPointer(locHPos, 2, gl.FLOAT, false, 16, 0);
+      gl.enableVertexAttribArray(locHUV);  gl.vertexAttribPointer(locHUV, 2, gl.FLOAT, false, 16, 8);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    // 4. Dual-Layer Wireframe Overlay (Mint = Skin, Magenta = Tearable Nylon)
     if (viewMode === 2) {
       gl.useProgram(wireProg);
-      gl.uniform2f(uWireScale, scaleX, scaleY);
-      gl.enableVertexAttribArray(locWirePos);
-      gl.vertexAttribPointer(locWirePos, 3, gl.FLOAT, false, B, 0);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wireIbo);
-      gl.drawElements(gl.LINES, lineEdges.length, gl.UNSIGNED_SHORT, 0);
+      gl.uniform2f(uWScale, scaleX, scaleY);
+      gl.enableVertexAttribArray(locWPos);
+
+      // Skin mesh
+      gl.uniform4f(uWColor, 0.30, 0.95, 0.68, 0.55);
+      gl.bindBuffer(gl.ARRAY_BUFFER, sVbo);
+      gl.vertexAttribPointer(locWPos, 3, gl.FLOAT, false, SB, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sWireIbo);
+      gl.drawElements(gl.LINES, sLineEdges.length, gl.UNSIGNED_SHORT, 0);
+
+      // Intact Stocking mesh
+      if (cWireCount > 0) {
+        gl.uniform4f(uWColor, 1.0, 0.42, 0.72, 0.92);
+        gl.bindBuffer(gl.ARRAY_BUFFER, cVbo);
+        gl.vertexAttribPointer(locWPos, 3, gl.FLOAT, false, C_STRIDE * 4, 0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cWireIbo);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, cWireIdxArr.subarray(0, cWireCount), gl.DYNAMIC_DRAW);
+        gl.drawElements(gl.LINES, cWireCount, gl.UNSIGNED_SHORT, 0);
+      }
     }
 
     requestAnimationFrame(frame);
