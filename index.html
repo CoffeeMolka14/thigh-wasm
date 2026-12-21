@@ -43,8 +43,8 @@
   button.view.active { background: #e8e2ee; color: #0b090e; border-color: #fff; }
   button:active { transform: scale(0.95); }
   #hint {
-    font-size: 10px; color: rgba(243, 236, 232, 0.58);
-    text-align: center; pointer-events: none;
+    font-size: 10px; color: rgba(243, 236, 232, 0.62);
+    text-align: center; pointer-events: none; max-width: 92vw;
   }
   #err {
     position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
@@ -59,11 +59,11 @@
   <div><span class="accent">HAND-WRITTEN .WAT</span> · SIMD128</div>
   <div id="stat-bin">physics.wasm: loading...</div>
   <div id="stat-perf">step: <span class="ok">0.00 ms</span> · 60 fps</div>
-  <div id="stat-mesh">1664 verts · torn: <span class="warn">0</span></div>
+  <div id="stat-mesh">1664 verts · rips: <span class="warn">0</span></div>
 </div>
 
 <div id="dock">
-  <div id="hint">Нажми и сожми — или переключись на Щипок, чтобы стянуть / порвать капрон</div>
+  <div id="hint">НАЖАТЬ: мягко давить и сжимать · ЩИПОК: вниз/вверх (складки), вбок или 2 пальца (разрыв)</div>
   <div class="row">
     <button id="btn-press" class="mode-press active">НАЖАТЬ</button>
     <button id="btn-pinch" class="mode-pinch">ЩИПОК · ЧУЛОК</button>
@@ -103,7 +103,6 @@
   document.getElementById('stat-bin').textContent =
     `physics.wasm: ${(wasmBytes / 1024).toFixed(2)} KB (${wasmBytes} B)`;
 
-  // --- Memory layout matching physics.wat ---
   const mem = wasm.memory.buffer;
   const S_COLS = 16, S_ROWS = 28;
   const S_THIGH = S_COLS * S_ROWS; // 448
@@ -115,7 +114,7 @@
 
   const Y_TOP = 0.96, Y_BOT = -0.96;
 
-  // Skin SoA views
+  // Skin SoA
   const sPosX      = new Float32Array(mem, 0,     S_N);
   const sPosY      = new Float32Array(mem, 4096,  S_N);
   const sPosZ      = new Float32Array(mem, 8192,  S_N);
@@ -128,7 +127,7 @@
   const sStiffHome = new Float32Array(mem, 36864, S_N);
   const sFlush     = new Float32Array(mem, 45056, S_N);
 
-  // Stocking SoA views
+  // Stocking SoA
   const cPosX    = new Float32Array(mem, 49152, C_N);
   const cPosY    = new Float32Array(mem, 53248, C_N);
   const cPosZ    = new Float32Array(mem, 57344, C_N);
@@ -140,7 +139,7 @@
   const cStretch = new Float32Array(mem, 81920, C_N);
   const cBunch   = new Float32Array(mem, 86016, C_N);
   const cTear    = new Float32Array(mem, 90112, C_N);
-  const cRestY   = new Float32Array(mem, 94208, C_N);
+  const cRun     = new Float32Array(mem, 94208, C_N);
 
   const touches  = new Float32Array(mem, 98304, 32);
   const cfgI32   = new Int32Array(mem,   98560, 20);
@@ -148,18 +147,15 @@
   const sCDV     = new DataView(mem,     131072);
   const cCDV     = new DataView(mem,     262144);
 
-  // --- Natural anatomical thigh contour ---
   const smoothstep = (e0, e1, x) => {
     const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
     return t * t * (3 - 2 * t);
   };
-  // Fuller hip curve at upper third, graceful taper into knee with slight lower contour
   const outerAbsX = (v) =>
     0.66 + 0.125 * Math.exp(-Math.pow((v - 0.16) / 0.27, 2))
-         - 0.27 * Math.pow(v, 1.38)
+         - 0.275 * Math.pow(v, 1.38)
          + 0.018 * Math.exp(-Math.pow((v - 0.88) / 0.11, 2));
 
-  // Inner thighs softly kiss in upper third, then gracefully part toward knee
   const innerAbsX = (v) =>
     0.005 + 0.068 * smoothstep(0.22, 0.78, v)
           + 0.018 * Math.exp(-Math.pow((v - 0.87) / 0.12, 2));
@@ -168,7 +164,6 @@
   const sUV    = new Float32Array(S_N * 2);
   const sLineEdges = [];
 
-  // Initialize Skin Mesh
   const initSkin = () => {
     for (let thigh = 0; thigh < 2; thigh++) {
       const base = thigh * S_THIGH;
@@ -191,33 +186,31 @@
           sPosZ[idx] = sOldZ[idx] = 0.0;
           sFlush[idx] = 0.0;
 
-          // 2.5D rounded anatomical depth + subtle knee cap contour near bottom
           const xLoc = u * 2.0 - 1.0;
-          const kneeCap = 0.032 * Math.exp(-Math.pow((v - 0.89) / 0.09, 2)) * Math.exp(-Math.pow(xLoc / 0.45, 2));
+          const kneeCap = 0.030 * Math.exp(-Math.pow((v - 0.89) / 0.09, 2)) * Math.exp(-Math.pow(xLoc / 0.45, 2));
           sBaseZ[idx] = halfW * 0.90 * Math.sqrt(Math.max(0.025, 1.0 - 0.94 * xLoc * xLoc)) + kneeCap;
           sUV[idx * 2]     = u;
           sUV[idx * 2 + 1] = v;
 
-          // Femur axis slightly toward outer center -> very plush inner/outer flesh!
           if (r === 0 || r === S_ROWS - 1) {
             sInvMass[idx]   = 0.0;
-            sStiffHome[idx] = 0.15;
+            sStiffHome[idx] = 0.25;
           } else {
+            // Firm femur + quadriceps core, soft plush subcutaneous inner/outer layer
             const femurU   = thigh === 0 ? 0.44 : 0.56;
             const boneDist = Math.min(1.0, Math.abs(u - femurU) / 0.56);
             const endFade  = Math.sin(v * Math.PI);
             const isInner  = (thigh === 0 && u > femurU) || (thigh === 1 && u < femurU);
-            const plush    = isInner ? 1.08 : 0.95;
+            const plush    = isInner ? 1.0 : 0.88;
 
-            sInvMass[idx]   = (0.24 + 0.76 * Math.pow(boneDist, 0.72)) * (0.28 + 0.72 * Math.pow(endFade, 0.42)) * plush;
-            sStiffHome[idx] = 0.0055 + 0.024 * (1.0 - boneDist) + 0.016 * (1.0 - endFade);
+            sInvMass[idx]   = (0.16 + 0.84 * Math.pow(boneDist, 0.95)) * (0.24 + 0.76 * Math.pow(endFade, 0.45)) * plush;
+            sStiffHome[idx] = 0.022 + 0.095 * (1.0 - boneDist) + 0.045 * (1.0 - endFade);
           }
         }
       }
     }
   };
 
-  // Build Skin Constraints
   let sCCount = 0;
   const addSkinC = (a, b, stiff, wire = false) => {
     const len = Math.hypot(sRestX[b] - sRestX[a], sRestY[b] - sRestY[a]);
@@ -237,28 +230,37 @@
     for (let r = 0; r < S_ROWS; r++) {
       for (let c = 0; c < S_COLS; c++) {
         const i = at(r, c);
-        if (c + 1 < S_COLS) addSkinC(i, at(r, c + 1), 0.64, true);
-        if (r + 1 < S_ROWS) addSkinC(i, at(r + 1, c), 0.64, true);
+        if (c + 1 < S_COLS) addSkinC(i, at(r, c + 1), 0.78, true);
+        if (r + 1 < S_ROWS) addSkinC(i, at(r + 1, c), 0.78, true);
         if (c + 1 < S_COLS && r + 1 < S_ROWS) {
-          addSkinC(i, at(r + 1, c + 1), 0.36, false);
-          addSkinC(at(r, c + 1), at(r + 1, c), 0.36, false);
+          addSkinC(i, at(r + 1, c + 1), 0.48, false);
+          addSkinC(at(r, c + 1), at(r + 1, c), 0.48, false);
         }
-        if (c + 2 < S_COLS) addSkinC(i, at(r, c + 2), 0.22, false);
-        if (r + 2 < S_ROWS) addSkinC(i, at(r + 2, c), 0.22, false);
+        if (c + 2 < S_COLS) addSkinC(i, at(r, c + 2), 0.34, false);
+        if (r + 2 < S_ROWS) addSkinC(i, at(r + 2, c), 0.34, false);
       }
-      addSkinC(at(r, 0), at(r, S_COLS - 1), 0.14, false);
+      addSkinC(at(r, 0), at(r, S_COLS - 1), 0.22, false);
     }
   }
 
-  // --- Stocking Mesh & Tearable Constraints ---
+  // --- Stockings: Continuous mesh (no blocky quad deletion!) ---
   const cUV = new Float32Array(C_N * 2);
+  const cTriIdx = [];
+  for (let thigh = 0; thigh < 2; thigh++) {
+    const base = thigh * C_THIGH;
+    for (let r = 0; r < C_ROWS - 1; r++) {
+      for (let c = 0; c < C_COLS - 1; c++) {
+        const i00 = base + r * C_COLS + c;
+        cTriIdx.push(i00, i00 + C_COLS, i00 + 1, i00 + 1, i00 + C_COLS, i00 + C_COLS + 1);
+      }
+    }
+  }
+
   let cCCount = 0;
-  // Store constraint indices per quad for real-time torn hole omission
-  const quadChecks = []; // [i00, i10, i01, i11, cTopH, cBotH, cLeftV, cRightV]
-  const cWireMap   = []; // [a, b, constraintIndex]
+  const cWireMap = [];
 
   const initStockings = () => {
-    const V_START = 0.27; // Thigh-high top welt band position
+    const V_START = 0.27;
     const V_END   = 1.00;
     for (let thigh = 0; thigh < 2; thigh++) {
       const base = thigh * C_THIGH;
@@ -277,25 +279,22 @@
           const x = leftX + u * (rightX - leftX);
 
           cPosX[idx] = cOldX[idx] = x;
-          cPosY[idx] = cOldY[idx] = cRestY[idx] = y;
+          cPosY[idx] = cOldY[idx] = y;
           cPosZ[idx] = cOldZ[idx] = 0.008;
-          cUParam[idx] = u;
+          cUParam[idx]  = u;
           cStretch[idx] = 0.0;
           cBunch[idx]   = 0.0;
           cTear[idx]    = 0.0;
+          cRun[idx]     = 0.0;
 
-          // Bottom edge anchored near knee/calf; everything above slides & folds freely!
           cInvMass[idx] = (r === C_ROWS - 1) ? 0.0 : 1.0;
-
           cUV[idx * 2]     = u;
           cUV[idx * 2 + 1] = cv;
         }
       }
     }
 
-    // Build stocking constraints
     cCCount = 0;
-    quadChecks.length = 0;
     cWireMap.length = 0;
 
     const addStockC = (a, b, stiff, maxR, flags, wire = false) => {
@@ -315,68 +314,53 @@
     for (let thigh = 0; thigh < 2; thigh++) {
       const base = thigh * C_THIGH;
       const at = (r, c) => base + r * C_COLS + c;
-      const hMap = new Int32Array(C_ROWS * (C_COLS - 1));
-      const vMap = new Int32Array((C_ROWS - 1) * C_COLS);
-
       for (let r = 0; r < C_ROWS; r++) {
         const isCuff = r <= 1;
         for (let c = 0; c < C_COLS; c++) {
           const i = at(r, c);
           if (c + 1 < C_COLS) {
-            // Horizontal weft: weaker in sheer nylon -> snaps first & starts vertical ladders!
-            const stiff = isCuff ? 0.88 : 0.68;
-            const maxR  = isCuff ? 2.15 : 1.56;
+            // Real sheer nylon+elastane: stretches ~2.1x-2.7x before snapping weft & running a vertical ladder
+            const stiff = isCuff ? 0.90 : 0.72;
+            const maxR  = isCuff ? 2.75 : 2.12;
             const fl    = 1 | 2 | (isCuff ? 4 : 0);
-            hMap[r * (C_COLS - 1) + c] = addStockC(i, at(r, c + 1), stiff, maxR, fl, true);
+            addStockC(i, at(r, c + 1), stiff, maxR, fl, true);
           }
           if (r + 1 < C_ROWS) {
-            // Vertical warp: stiff in tension (pulls up), soft in compression (folds down!)
-            const stiff = 0.78;
-            const maxR  = isCuff ? 2.25 : 1.88;
+            // Vertical warp: strong in pull-up (3.2x), ultra-soft in compression so sliding down folds cleanly!
+            const stiff = 0.80;
+            const maxR  = 3.25;
             const fl    = 1 | 8 | (isCuff ? 4 : 0);
-            vMap[r * C_COLS + c] = addStockC(i, at(r + 1, c), stiff, maxR, fl, true);
+            addStockC(i, at(r + 1, c), stiff, maxR, fl, true);
           }
           if (c + 1 < C_COLS && r + 1 < C_ROWS) {
-            const maxR = isCuff ? 2.20 : 1.68;
-            addStockC(i, at(r + 1, c + 1), 0.24, maxR, 1, false);
-            addStockC(at(r, c + 1), at(r + 1, c), 0.24, maxR, 1, false);
+            const maxR = isCuff ? 2.80 : 2.35;
+            addStockC(i, at(r + 1, c + 1), 0.22, maxR, 1, false);
+            addStockC(at(r, c + 1), at(r + 1, c), 0.22, maxR, 1, false);
           }
-        }
-      }
-
-      for (let r = 0; r < C_ROWS - 1; r++) {
-        for (let c = 0; c < C_COLS - 1; c++) {
-          quadChecks.push(
-            at(r, c), at(r, c + 1), at(r + 1, c), at(r + 1, c + 1),
-            hMap[r * (C_COLS - 1) + c],
-            hMap[(r + 1) * (C_COLS - 1) + c],
-            vMap[r * C_COLS + c],
-            vMap[r * C_COLS + (c + 1)]
-          );
         }
       }
     }
     cfgI32[11] = cCCount;
-    cfgI32[17] = 0; // torn_count = 0
+    cfgI32[17] = 0;
   };
 
-  // Write config block
+  // Viscoelastic non-jelly config
   cfgI32[0]  = S_N;
   cfgI32[1]  = sCCount;
-  cfgI32[2]  = 6;       // PBD substeps
-  cfgF32[3]  = 0.946;   // livelier soft-tissue damping
-  cfgF32[4]  = -0.00012;
-  cfgF32[5]  = 0.085;   // softer Z depth elasticity
-  cfgF32[6]  = 0.905;   // Z jiggle damping
-  cfgF32[7]  = 0.56;    // stronger Poisson volume bulge
+  cfgI32[2]  = 8;        // firmer substeps
+  cfgF32[3]  = 0.835;    // viscoelastic damping (fleshy, not jelly!)
+  cfgF32[4]  = -0.00006;
+  cfgF32[5]  = 0.145;    // Z elasticity
+  cfgF32[6]  = 0.815;    // Z viscous damping
+  cfgF32[7]  = 0.48;     // Poisson volume bulge
   cfgI32[8]  = S_COLS;
   cfgI32[9]  = S_ROWS;
   cfgI32[10] = C_N;
   cfgI32[12] = C_COLS;
   cfgI32[13] = C_ROWS;
-  cfgF32[14] = 0.84;    // stocking damping/friction
-  cfgF32[15] = 0.72;    // cuff skindentation tightness
-  cfgF32[16] = 1.00;    // tear multiplier
+  cfgF32[14] = 0.82;     // cloth friction damping
+  cfgF32[15] = 0.76;     // cuff skindentation
+  cfgF32[16] = 0.0;      // tear_enabled (toggled live only during PINCH touch)
   cfgF32[18] = Y_TOP;
   cfgF32[19] = Y_BOT;
 
@@ -404,7 +388,7 @@
     gl_Position = vec4(aPos.x * uScale.x, aPos.y * uScale.y, 0.0, 1.0);
   }`;
 
-  // Velvet-matte realistic skin shader (no plastic specular, warm inter-thigh bounce)
+  // Warm matte-velvet skin with subsurface shadow shift (no muddy gray craters!)
   const SKIN_FS = `#version 300 es
   precision highp float;
   in vec3 vPos;
@@ -415,9 +399,7 @@
   uniform int uMode;
   out vec4 outColor;
 
-  float hash(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-  }
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
   float noise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
@@ -431,67 +413,62 @@
     if (uMode == 2) { outColor = vec4(0.06, 0.055, 0.08, 1.0); return; }
 
     vec3 V  = vec3(0.0, 0.0, 1.0);
-    vec3 L1 = normalize(vec3(-0.38, 0.52, 0.76));
-    vec3 L2 = normalize(vec3(0.68, -0.22, 0.45));
+    vec3 L1 = normalize(vec3(-0.36, 0.50, 0.78));
+    vec3 L2 = normalize(vec3(0.66, -0.20, 0.48));
 
-    float NdotL = dot(N, L1);
-    float wrapDiff = clamp((NdotL + 0.44) / 1.44, 0.0, 1.0);
-    float fillDiff = max(dot(N, L2), 0.0) * 0.22;
+    float NdotL    = dot(N, L1);
+    float wrapDiff = clamp((NdotL + 0.48) / 1.48, 0.0, 1.0);
+    float fillDiff = max(dot(N, L2), 0.0) * 0.24;
+    float sss      = exp(-pow((NdotL - 0.04) * 2.6, 2.0)) * 0.22;
 
-    // Warm subsurface scattering along terminator
-    float sss = exp(-pow((NdotL - 0.02) * 2.8, 2.0)) * 0.20;
-
-    // Matte-velvet skin micro-sheen (soft & wide, never oily plastic!)
     vec3 H1 = normalize(L1 + V);
-    float specVelvet = pow(max(dot(N, H1), 0.0), 10.0) * 0.085;
-    float specFine   = pow(max(dot(N, H1), 0.0), 36.0) * 0.038;
+    float specVelvet = pow(max(dot(N, H1), 0.0), 11.0) * 0.075;
+    float specFine   = pow(max(dot(N, H1), 0.0), 34.0) * 0.030;
     float fresnel    = pow(1.0 - max(dot(N, V), 0.0), 2.8);
 
-    // Subtle procedural skin pore & warmth variation
-    float micro = (noise(vUV * vec2(140.0, 260.0)) - 0.5) * 0.022;
-    float macro = (noise(vUV * vec2(12.0, 18.0)) - 0.5) * 0.025;
+    float micro = (noise(vUV * vec2(150.0, 270.0)) - 0.5) * 0.018;
+    float macro = (noise(vUV * vec2(12.0, 18.0)) - 0.5) * 0.022;
 
-    vec3 skinBase  = vec3(0.93, 0.76, 0.68) + vec3(macro, macro * 0.6, macro * 0.4);
-    vec3 skinDeep  = vec3(0.54, 0.34, 0.31);
-    vec3 sssTint   = vec3(0.94, 0.46, 0.40);
-    vec3 warmFlush = vec3(0.92, 0.56, 0.52);
+    vec3 skinBase  = vec3(0.94, 0.77, 0.69) + vec3(macro, macro * 0.6, macro * 0.4);
+    vec3 skinWarmShadow = vec3(0.64, 0.41, 0.36);
+    vec3 sssTint   = vec3(0.95, 0.49, 0.42);
+    vec3 warmFlush = vec3(0.93, 0.58, 0.54);
 
-    // Subtle natural blush from pressure (toned down, realistic)
-    vec3 albedo = mix(skinBase, warmFlush, clamp(vFlush * 0.22, 0.0, 0.20));
+    vec3 albedo = mix(skinBase, warmFlush, clamp(vFlush * 0.20, 0.0, 0.18));
 
-    // Inner thigh cleft occlusion + warm bounced light between legs
+    // Warm subsurface fold shadowing inside finger indentation (never dead gray!)
+    float dentDepth = clamp(-vDispZ * 1.45, 0.0, 0.55);
     float gapDist   = abs(vPos.x);
-    float midlineAO = mix(0.56, 1.0, smoothstep(0.008, 0.18, gapDist));
-    float bounce    = exp(-gapDist * 14.0) * smoothstep(0.9, 0.1, vUV.y) * 0.14;
+    float midlineAO = mix(0.58, 1.0, smoothstep(0.008, 0.18, gapDist));
+    float bounce    = exp(-gapDist * 14.0) * smoothstep(0.9, 0.1, vUV.y) * 0.15;
+    float skirtAO   = mix(0.45, 1.0, smoothstep(0.07, 0.19, vUV.y));
+    float botFade   = smoothstep(1.0, 0.90, vUV.y);
+    float ao = midlineAO * skirtAO;
 
-    // Skindentation & finger dimple shadow + skirt top cast shadow
-    float dimpleAO = clamp(1.0 + vDispZ * 0.52, 0.60, 1.05);
-    float skirtAO  = mix(0.42, 1.0, smoothstep(0.07, 0.19, vUV.y));
-    float botFade  = smoothstep(1.0, 0.90, vUV.y);
-    float ao = midlineAO * dimpleAO * skirtAO;
-
-    vec3 col = mix(skinDeep, albedo, wrapDiff * 0.80 + 0.20) * ao;
+    vec3 col = mix(skinWarmShadow, albedo, wrapDiff * 0.82 + 0.18);
+    col = mix(col, skinWarmShadow * 0.92, dentDepth * 0.48);
+    col *= ao;
     col += albedo * fillDiff * ao;
-    col += sssTint * (sss + bounce) * midlineAO * skirtAO;
-    col += vec3(1.0, 0.93, 0.89) * (specVelvet + specFine) * ao;
-    col += vec3(0.95, 0.78, 0.74) * fresnel * 0.16 * midlineAO * skirtAO;
+    col += sssTint * (sss + bounce + dentDepth * 0.10) * ao;
+    col += vec3(1.0, 0.93, 0.89) * (specVelvet + specFine) * ao * (1.0 - dentDepth * 0.5);
+    col += vec3(0.95, 0.78, 0.74) * fresnel * 0.15 * ao;
     col += micro;
 
     col = mix(vec3(0.043, 0.035, 0.055), col, 0.15 + 0.85 * botFade);
     outColor = vec4(col, 1.0);
   }`;
 
-  // Semi-transparent black nylon stocking shader (20-35 denier Fresnel + Stretch + Bunch Folds + Ladder Runs)
+  // Organic Pixel-Level Tearing + Fine Frayed Micro-Fibers + Thin Vertical Ladder Runs ("strelki")
   const STOCK_VS = `#version 300 es
   in vec3 aPos;
   in vec3 aNorm;
   in vec2 aUV;
-  in vec3 aCloth; // x = stretch, y = bunch, z = tear
+  in vec4 aCloth; // x = stretch, y = bunch, z = tear, w = run
   uniform vec2 uScale;
   out vec3 vPos;
   out vec3 vNorm;
   out vec2 vUV;
-  out vec3 vCloth;
+  out vec4 vCloth;
   void main() {
     vPos   = aPos;
     vNorm  = aNorm;
@@ -505,84 +482,113 @@
   in vec3 vPos;
   in vec3 vNorm;
   in vec2 vUV;
-  in vec3 vCloth;
+  in vec4 vCloth;
   uniform int uMode;
   out vec4 outColor;
 
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+               mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+  }
+  float fbm(vec2 p) {
+    return noise(p) * 0.56 + noise(p * 2.13 + 7.4) * 0.29 + noise(p * 4.47 + 19.1) * 0.15;
+  }
+
   void main() {
-    if (uMode == 2) discard; // Wireframe mode draws stock lines separately
+    if (uMode == 2) discard;
+
+    float stretch = vCloth.x;
+    float bunch   = vCloth.y;
+    float tear    = vCloth.z;
+    float run     = vCloth.w;
+
+    // --- Organic Per-Pixel Tear Cutout (ZERO grid squares!) ---
+    // Anisotropic noise stretched along vertical knit columns creates jagged almond rips
+    float nMacro = fbm(vec2(vUV.x * 22.0, vUV.y * 9.5));
+    float nFray  = noise(vec2(vUV.x * 130.0, vUV.y * 42.0));
+    float tearField = tear + (nMacro - 0.46) * 0.36 + (nFray - 0.5) * 0.14;
+
+    // Fine horizontal snapped weft fibers bridging across tear edges
+    float rungsFine = pow(0.5 + 0.5 * sin(vUV.y * 460.0 + nMacro * 6.0), 3.0);
+    float bridgeMask = 0.0;
+
+    if (tearField > 0.56) {
+      // Between 0.56 and 0.74 leave sparse translucent bridging strands; beyond 0.74 open hole!
+      float openT = smoothstep(0.56, 0.76, tearField);
+      float strandKeep = rungsFine * (1.0 - openT) * step(0.45, nFray);
+      if (strandKeep < 0.22) discard;
+      bridgeMask = strandKeep;
+    }
+
     vec3 N = normalize(vNorm);
     if (uMode == 1) {
       outColor = vec4(N * 0.5 + 0.5, 0.55);
       return;
     }
 
-    float stretch = vCloth.x;
-    float bunch   = vCloth.y;
-    float tear    = vCloth.z;
-
     vec3 V  = vec3(0.0, 0.0, 1.0);
-    vec3 L1 = normalize(vec3(-0.38, 0.52, 0.76));
+    vec3 L1 = normalize(vec3(-0.36, 0.50, 0.78));
     vec3 H1 = normalize(L1 + V);
 
-    // Accordion wrinkle fold ripple when pulled down & bunched
-    float foldPhase = vUV.y * 150.0 + sin(vUV.x * 16.0) * 1.4;
-    float foldWave  = sin(foldPhase) * clamp(bunch * 1.65, 0.0, 1.0);
-    N = normalize(N + vec3(0.0, foldWave * 0.42, 0.0));
+    // Rich 3D accordion folds when pulled down
+    float foldPhase = vUV.y * 135.0 + sin(vUV.x * 14.0) * 1.5;
+    float foldWave  = sin(foldPhase) * clamp(bunch * 1.85, 0.0, 1.0);
+    N = normalize(N + vec3(0.0, foldWave * 0.48, 0.0));
 
-    float NdotV = max(dot(N, V), 0.0);
+    float NdotV   = max(dot(N, V), 0.0);
     float fresnel = pow(1.0 - NdotV, 1.72);
 
-    // Top elastic cuff / welt band (vUV.y < 0.095)
     float isCuff   = 1.0 - smoothstep(0.082, 0.102, vUV.y);
     float seamLine = exp(-pow((vUV.y - 0.092) / 0.006, 2.0));
     float topTrim  = 1.0 - smoothstep(0.012, 0.028, vUV.y);
 
-    // Fine nylon micro-weave pattern
-    float weaveU = sin(vUV.x * 260.0);
-    float weaveV = sin(vUV.y * 380.0);
-    float weave  = (weaveU * weaveV) * 0.5 + 0.5;
+    float weave = (sin(vUV.x * 260.0) * sin(vUV.y * 380.0)) * 0.5 + 0.5;
 
-    // Sheer denier opacity: sheer in center, dense black at grazing thigh edges
-    float sheerAlpha = mix(0.38, 0.93, fresnel);
-    // Stretching thins the nylon so more skin shines through
-    sheerAlpha -= clamp(stretch * 0.25, 0.0, 0.22);
-    // Bunching stacks layers -> denser & darker
-    sheerAlpha = mix(sheerAlpha, 0.96, clamp(bunch * 0.85, 0.0, 0.88));
-    // Cuff is thick matte-satin black elastic
-    float alpha = mix(sheerAlpha, 0.94, isCuff);
+    // 20-30 denier Fresnel translucency
+    float sheerAlpha = mix(0.36, 0.93, fresnel);
+    sheerAlpha -= clamp(stretch * 0.22, 0.0, 0.22);
+    sheerAlpha  = mix(sheerAlpha, 0.97, clamp(bunch * 0.90, 0.0, 0.92));
+    float alpha = mix(sheerAlpha, 0.95, isCuff);
     alpha += seamLine * 0.12;
 
-    // Lace/scalloped subtle rib on the very top edge
     float rib = 0.5 + 0.5 * sin(vUV.x * 95.0);
-    alpha *= mix(1.0, 0.78 + 0.22 * rib, topTrim);
+    alpha *= mix(1.0, 0.80 + 0.20 * rib, topTrim);
 
-    // Vertical ladder run ("strelka") frayed texture near ripped areas
-    float ladderMask = clamp((tear - 0.12) * 1.35, 0.0, 1.0);
-    float ladderRungs = 0.5 + 0.5 * sin(vUV.y * 310.0);
-    alpha = mix(alpha, alpha * (0.28 + 0.48 * ladderRungs), ladderMask * 0.82);
+    // Recoiled curled dark nylon rim right around the tear boundary
+    float tearRim = smoothstep(0.38, 0.52, tearField) * (1.0 - smoothstep(0.52, 0.59, tearField));
+    alpha = mix(alpha, 0.94, tearRim * 0.75);
 
-    // Nylon color & silky cool-sheen specular
-    vec3 nylonDark  = vec3(0.035, 0.030, 0.044);
-    vec3 nylonSheen = vec3(0.24, 0.21, 0.27);
+    // Narrow vertical knitted ladder run ("strelka") with fine horizontal weft rungs
+    float waleTrack  = smoothstep(0.12, 0.72, run) * (0.45 + 0.55 * smoothstep(0.25, 0.75, sin(vUV.x * 165.0 + nMacro * 3.0) * 0.5 + 0.5));
+    float ladderRung = 0.5 + 0.5 * sin(vUV.y * 420.0);
+    alpha = mix(alpha, alpha * (0.18 + 0.44 * ladderRung), waleTrack * 0.86);
+
+    // Sparse bridging micro-strands inside the rip lip
+    if (bridgeMask > 0.0) {
+      alpha = bridgeMask * 0.65;
+    }
+
+    vec3 nylonDark  = vec3(0.032, 0.028, 0.042);
+    vec3 nylonSheen = vec3(0.25, 0.22, 0.28);
     float specNylon = pow(max(dot(N, H1), 0.0), 16.0) * (0.34 + 0.18 * (1.0 - isCuff));
-    float specFold  = max(foldWave, 0.0) * 0.14;
-    float cuffRim   = isCuff * pow(1.0 - NdotV, 2.2) * 0.15;
+    float specFold  = max(foldWave, 0.0) * 0.18;
+    float cuffRim   = isCuff * pow(1.0 - NdotV, 2.2) * 0.14;
 
     vec3 col = nylonDark;
-    col += nylonSheen * (specNylon + specFold + cuffRim);
-    col += vec3(0.05, 0.045, 0.06) * weave * (1.0 - isCuff);
-    col += vec3(0.20, 0.18, 0.22) * ladderMask * ladderRungs * 0.35;
-    col *= (0.86 + 0.14 * smoothstep(0.0, 0.12, abs(vPos.x))); // subtle cleft darkening
+    col += nylonSheen * (specNylon + specFold + cuffRim + tearRim * 0.16);
+    col += vec3(0.045, 0.04, 0.055) * weave * (1.0 - isCuff);
+    col += vec3(0.18, 0.16, 0.21) * waleTrack * ladderRung * 0.30;
+    col *= (0.86 + 0.14 * smoothstep(0.0, 0.12, abs(vPos.x)));
 
-    // Soft studio fade at bottom edge
     float botFade = smoothstep(1.0, 0.88, vUV.y);
     alpha *= (0.25 + 0.75 * botFade);
 
     outColor = vec4(col, clamp(alpha, 0.0, 0.98));
   }`;
 
-  // Dark pleated skirt hem framing top hip silhouette (grounds anatomy)
   const HEM_VS = `#version 300 es
   in vec2 aPos;
   in vec2 aUV;
@@ -606,16 +612,13 @@
     vec3 fabric = mix(vec3(0.055, 0.048, 0.072), vec3(0.11, 0.095, 0.14), pleats * 0.55);
     if (uMode == 1) fabric = vec3(0.25, 0.22, 0.32);
     vec3 col = mix(vec3(0.02, 0.015, 0.025), fabric, edge);
-    float a = max(edge, shadow);
-    outColor = vec4(col, a);
+    outColor = vec4(col, max(edge, shadow));
   }`;
 
   const WIRE_VS = `#version 300 es
   in vec3 aPos;
   uniform vec2 uScale;
-  void main() {
-    gl_Position = vec4(aPos.x * uScale.x, aPos.y * uScale.y, 0.0, 1.0);
-  }`;
+  void main() { gl_Position = vec4(aPos.x * uScale.x, aPos.y * uScale.y, 0.0, 1.0); }`;
   const WIRE_FS = `#version 300 es
   precision highp float;
   uniform vec4 uColor;
@@ -643,7 +646,6 @@
   const hemProg   = makeProg(HEM_VS, HEM_FS);
   const wireProg  = makeProg(WIRE_VS, WIRE_FS);
 
-  // Skin static indices
   const sTriIdx = [];
   for (let thigh = 0; thigh < 2; thigh++) {
     const base = thigh * S_THIGH;
@@ -655,7 +657,7 @@
     }
   }
 
-  const S_STRIDE = 10; // x,y,z, nx,ny,nz, u,v, dispZ, flush
+  const S_STRIDE = 10;
   const sVData = new Float32Array(S_N * S_STRIDE);
   const sVbo = gl.createBuffer();
   const sIbo = gl.createBuffer();
@@ -666,16 +668,16 @@
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sWireIbo);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(sLineEdges), gl.STATIC_DRAW);
 
-  // Stocking dynamic buffers (omits torn quads!)
-  const C_STRIDE = 11; // x,y,z, nx,ny,nz, u,v, stretch, bunch, tear
+  // Stocking buffers (static triangle mesh, organic per-pixel rip discard!)
+  const C_STRIDE = 12; // x,y,z, nx,ny,nz, u,v, stretch, bunch, tear, run
   const cVData = new Float32Array(C_N * C_STRIDE);
-  const cTriIdxArr  = new Uint16Array((C_ROWS - 1) * (C_COLS - 1) * 2 * 6);
   const cWireIdxArr = new Uint16Array(cWireMap.length);
   const cVbo = gl.createBuffer();
   const cIbo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cIbo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(cTriIdx), gl.STATIC_DRAW);
   const cWireIbo = gl.createBuffer();
 
-  // Top skirt hem quad
   const hemVerts = new Float32Array([
     -1.05, 1.06, 0, 0,
      1.05, 1.06, 1, 0,
@@ -686,7 +688,6 @@
   gl.bindBuffer(gl.ARRAY_BUFFER, hemVbo);
   gl.bufferData(gl.ARRAY_BUFFER, hemVerts, gl.STATIC_DRAW);
 
-  // --- Viewport & aspect mapping ---
   let scaleX = 1, scaleY = 1;
   const resize = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -711,8 +712,7 @@
     return [nx / scaleX, ny / scaleY];
   };
 
-  // --- Interaction Mode & Multi-Touch ---
-  let touchMode = 0; // 0 = Press/Squish, 1 = Pinch Stocking
+  let touchMode = 0;
   const btnPress = document.getElementById('btn-press');
   const btnPinch = document.getElementById('btn-pinch');
   const hint = document.getElementById('hint');
@@ -721,8 +721,8 @@
     btnPress.classList.toggle('active', m === 0);
     btnPinch.classList.toggle('active', m === 1);
     hint.textContent = m === 0
-      ? 'Режим НАЖАТЬ: дави, сжимай 2 пальцами, мни мягкие ткани'
-      : 'Режим ЩИПОК: тяни чулок вниз в гармошку, вверх или рви вбок / 2 пальцами';
+      ? 'НАЖАТЬ: мягкая поверхность + упругие мышцы внутри (чулок не рвётся)'
+      : 'ЩИПОК: тяни вниз/вверх для складок-гармошки · вбок или 2 пальца чтобы порвать';
   };
   btnPress.addEventListener('click', () => setMode(0));
   btnPinch.addEventListener('click', () => setMode(1));
@@ -745,7 +745,7 @@
   let slapSide = -1;
   document.getElementById('btn-slap').addEventListener('click', () => {
     slapSide = -slapSide;
-    wasm.slap_impulse(slapSide * 0.36, 0.14, slapSide * 1.45);
+    wasm.slap_impulse(slapSide * 0.36, 0.12, slapSide * 1.25);
   });
 
   const pointers = new Map();
@@ -767,7 +767,6 @@
   canvas.addEventListener('pointerup', endPointer);
   canvas.addEventListener('pointercancel', endPointer);
 
-  // --- Update 2.5D vertex buffers & normals ---
   const sZTot = new Float32Array(S_N);
   const cZTot = new Float32Array(C_N);
 
@@ -777,16 +776,13 @@
     const ft = rf - sr;
     const base = thigh * S_THIGH;
     const i0 = base + sr * S_COLS + col;
-    const i1 = i0 + S_COLS;
-    return sZTot[i0] + (sZTot[i1] - sZTot[i0]) * ft;
+    return sZTot[i0] + (sZTot[i0 + S_COLS] - sZTot[i0]) * ft;
   };
 
-  let cTriCount = 0;
   let cWireCount = 0;
 
   const updateBuffers = () => {
-    // 1. Skin vertices & smooth 2.5D normals
-    for (let i = 0; i < S_N; i++) sZTot[i] = sBaseZ[i] + sPosZ[i] * 0.38;
+    for (let i = 0; i < S_N; i++) sZTot[i] = sBaseZ[i] + sPosZ[i] * 0.28;
 
     for (let thigh = 0; thigh < 2; thigh++) {
       const base = thigh * S_THIGH;
@@ -821,7 +817,6 @@
       }
     }
 
-    // 2. Stocking vertices (surface Z = underlying skin Z + cloth lift/pleats)
     for (let thigh = 0; thigh < 2; thigh++) {
       const base = thigh * C_THIGH;
       for (let r = 0; r < C_ROWS; r++) {
@@ -847,36 +842,19 @@
           const len = Math.hypot(nx, ny, nz) || 1.0;
 
           const o = i * C_STRIDE;
-          cVData[o + 0] = cPosX[i];
-          cVData[o + 1] = cPosY[i];
-          cVData[o + 2] = cZTot[i];
-          cVData[o + 3] = nx / len;
-          cVData[o + 4] = ny / len;
-          cVData[o + 5] = nz / len;
-          cVData[o + 6] = cUV[i * 2];
-          cVData[o + 7] = cUV[i * 2 + 1];
-          cVData[o + 8] = cStretch[i];
-          cVData[o + 9] = cBunch[i];
+          cVData[o + 0]  = cPosX[i];
+          cVData[o + 1]  = cPosY[i];
+          cVData[o + 2]  = cZTot[i];
+          cVData[o + 3]  = nx / len;
+          cVData[o + 4]  = ny / len;
+          cVData[o + 5]  = nz / len;
+          cVData[o + 6]  = cUV[i * 2];
+          cVData[o + 7]  = cUV[i * 2 + 1];
+          cVData[o + 8]  = cStretch[i];
+          cVData[o + 9]  = cBunch[i];
           cVData[o + 10] = cTear[i];
+          cVData[o + 11] = cRun[i];
         }
-      }
-    }
-
-    // 3. Rebuild intact stocking triangles (torn quads drop out cleanly revealing bare skin!)
-    cTriCount = 0;
-    for (let q = 0; q < quadChecks.length; q += 8) {
-      const fTop = cCDV.getInt32(quadChecks[q + 4] * 24 + 20, true);
-      const fBot = cCDV.getInt32(quadChecks[q + 5] * 24 + 20, true);
-      const fLft = cCDV.getInt32(quadChecks[q + 6] * 24 + 20, true);
-      const fRgt = cCDV.getInt32(quadChecks[q + 7] * 24 + 20, true);
-      if ((fTop & 1) && (fBot & 1) && (fLft & 1) && (fRgt & 1)) {
-        const i00 = quadChecks[q], i10 = quadChecks[q + 1], i01 = quadChecks[q + 2], i11 = quadChecks[q + 3];
-        cTriIdxArr[cTriCount++] = i00;
-        cTriIdxArr[cTriCount++] = i01;
-        cTriIdxArr[cTriCount++] = i10;
-        cTriIdxArr[cTriCount++] = i10;
-        cTriIdxArr[cTriCount++] = i01;
-        cTriIdxArr[cTriCount++] = i11;
       }
     }
 
@@ -891,7 +869,6 @@
     }
   };
 
-  // --- Attribute / Uniform Locations ---
   const locSPos   = gl.getAttribLocation(skinProg, 'aPos');
   const locSNorm  = gl.getAttribLocation(skinProg, 'aNorm');
   const locSUV    = gl.getAttribLocation(skinProg, 'aUV');
@@ -916,7 +893,6 @@
   const uWScale   = gl.getUniformLocation(wireProg, 'uScale');
   const uWColor   = gl.getUniformLocation(wireProg, 'uColor');
 
-  // --- Main Render Loop ---
   const statPerf = document.getElementById('stat-perf');
   const statMesh = document.getElementById('stat-mesh');
   let stepAccum = 0, frames = 0, lastFpsTime = performance.now();
@@ -932,12 +908,15 @@
       touches[b + 2] = p.y;
       touches[b + 3] = p.dx;
       touches[b + 4] = p.dy;
-      touches[b + 5] = touchMode === 0 ? 0.28 : 0.25;
+      touches[b + 5] = touchMode === 0 ? 0.27 : 0.24;
       touches[b + 6] = touchMode;
       touches[b + 7] = 1.0;
       p.dx = 0; p.dy = 0;
       slot++;
     }
+
+    // Stockings can ONLY rip while actively pinching/pulling in PINCH mode
+    cfgF32[16] = (touchMode === 1 && pointers.size > 0) ? 1.0 : 0.0;
 
     const t0 = performance.now();
     wasm.step();
@@ -948,7 +927,7 @@
       const avgMs = stepAccum / frames;
       const fps = Math.round((frames * 1000) / (now - lastFpsTime));
       statPerf.innerHTML = `step: <span class="ok">${avgMs.toFixed(3)} ms</span> · ${fps} fps`;
-      statMesh.innerHTML = `${S_N + C_N} verts · torn: <span class="warn">${cfgI32[17]}</span>`;
+      statMesh.innerHTML = `${S_N + C_N} verts · rips: <span class="warn">${cfgI32[17]}</span>`;
       stepAccum = 0; frames = 0; lastFpsTime = now;
     }
 
@@ -957,7 +936,7 @@
     gl.clearColor(0.043, 0.035, 0.055, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    // 1. Draw Skin
+    // 1. Skin
     gl.disable(gl.BLEND);
     gl.useProgram(skinProg);
     gl.uniform2f(uSScale, scaleX, scaleY);
@@ -974,14 +953,14 @@
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sIbo);
     gl.drawElements(gl.TRIANGLES, sTriIdx.length, gl.UNSIGNED_SHORT, 0);
 
-    // 2. Draw Semi-Transparent Black Nylon Stockings
+    // 2. Sheer Black Nylon Stockings
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, cVbo);
     gl.bufferData(gl.ARRAY_BUFFER, cVData, gl.DYNAMIC_DRAW);
 
-    if (viewMode !== 2 && cTriCount > 0) {
+    if (viewMode !== 2) {
       gl.useProgram(stockProg);
       gl.uniform2f(uCScale, scaleX, scaleY);
       gl.uniform1i(uCMode, viewMode);
@@ -989,14 +968,12 @@
       gl.enableVertexAttribArray(locCPos);   gl.vertexAttribPointer(locCPos, 3, gl.FLOAT, false, CB, 0);
       gl.enableVertexAttribArray(locCNorm);  gl.vertexAttribPointer(locCNorm, 3, gl.FLOAT, false, CB, 12);
       gl.enableVertexAttribArray(locCUV);    gl.vertexAttribPointer(locCUV, 2, gl.FLOAT, false, CB, 24);
-      gl.enableVertexAttribArray(locCCloth); gl.vertexAttribPointer(locCCloth, 3, gl.FLOAT, false, CB, 32);
-
+      gl.enableVertexAttribArray(locCCloth); gl.vertexAttribPointer(locCCloth, 4, gl.FLOAT, false, CB, 32);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cIbo);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, cTriIdxArr.subarray(0, cTriCount), gl.DYNAMIC_DRAW);
-      gl.drawElements(gl.TRIANGLES, cTriCount, gl.UNSIGNED_SHORT, 0);
+      gl.drawElements(gl.TRIANGLES, cTriIdx.length, gl.UNSIGNED_SHORT, 0);
     }
 
-    // 3. Draw Top Skirt / Hip Hem Framing
+    // 3. Top Hem Framing
     if (viewMode !== 2) {
       gl.useProgram(hemProg);
       gl.uniform2f(uHScale, scaleX, scaleY);
@@ -1007,20 +984,18 @@
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
-    // 4. Dual-Layer Wireframe Overlay (Mint = Skin, Magenta = Tearable Nylon)
+    // 4. Dual-Layer Wireframe
     if (viewMode === 2) {
       gl.useProgram(wireProg);
       gl.uniform2f(uWScale, scaleX, scaleY);
       gl.enableVertexAttribArray(locWPos);
 
-      // Skin mesh
       gl.uniform4f(uWColor, 0.30, 0.95, 0.68, 0.55);
       gl.bindBuffer(gl.ARRAY_BUFFER, sVbo);
       gl.vertexAttribPointer(locWPos, 3, gl.FLOAT, false, SB, 0);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sWireIbo);
       gl.drawElements(gl.LINES, sLineEdges.length, gl.UNSIGNED_SHORT, 0);
 
-      // Intact Stocking mesh
       if (cWireCount > 0) {
         gl.uniform4f(uWColor, 1.0, 0.42, 0.72, 0.92);
         gl.bindBuffer(gl.ARRAY_BUFFER, cVbo);
